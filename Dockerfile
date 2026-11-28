@@ -9,6 +9,7 @@ RUN go mod download
 
 COPY . .
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o xfeed-api ./cmd/api
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o xfeed-worker ./cmd/worker
 
 # ---- 运行阶段 ----
 FROM alpine:3.21
@@ -18,6 +19,7 @@ ENV TZ=Asia/Shanghai
 
 WORKDIR /app
 COPY --from=builder /app/xfeed-api /usr/local/bin/xfeed-api
+COPY --from=builder /app/xfeed-worker /usr/local/bin/xfeed-worker
 COPY --from=builder /app/configs /etc/xfeed/configs
 COPY --from=builder /app/migrations /etc/xfeed/migrations
 

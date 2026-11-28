@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>鹈鹕骑单车</title>
+  <style>
+    :root {
+      color-scheme: light;
+      color: #263f3c;
+      background: #f6f1e6;
+      font-family: "Source Sans 3", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      min-height: 100vh;
+      margin: 0;
+      background: radial-gradient(ellipse at 50% 0%, #fffcf3 0%, #f6f1e6 74%);
+    }
+
+    main {
+      width: min(100% - clamp(32px, 9vw, 144px), 1120px);
+      margin-inline: auto;
+      padding-block: clamp(26px, 6vh, 68px) 32px;
+    }
+
+    header {
+      display: flex;
+      gap: 16px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: clamp(14px, 3vw, 25px);
+    }
+
+    h1 {
+      margin: 0;
+      font-family: "Cormorant Garamond", "Noto Serif CJK SC", "Songti SC",
+        "SimSun", serif;
+      font-size: clamp(30px, 5.1vw, 63px);
+      font-weight: 700;
+      letter-spacing: .075em;
+      line-height: 1.15;
+    }
+
+    button {
+      display: inline-flex;
+      flex: none;
+      align-items: center;
+      gap: 9px;
+      min-height: 44px;
+      padding: 0 14px;
+      border: 1px solid #aeb8a8;
+      border-radius: 100px;
+      color: inherit;
+      background: #fffaf0;
+      font-family: inherit;
+      font-size: .8125rem;
+      font-weight: 600;
+      line-height: 1;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 160ms ease, border-color 160ms ease, scale 160ms ease;
+    }
+
+    button:hover {
+      border-color: #557769;
+      background: #e7eee3;
+    }
+
+    button:active { scale: .96; }
+    button:focus-visible { outline: 2px solid #386856; outline-offset: 4px; }
+    button[hidden] { display: none; }
+
+    .icon {
+      position: relative;
+      width: 13px;
+      height: 13px;
+      display: inline-grid;
+      place-items: center;
+    }
+
+    .icon::before, .icon::after {
+      grid-area: 1 / 1;
+      content: "";
+      transition: opacity 160ms ease, scale 160ms ease;
+    }
+
+    .icon::before {
+      width: 8px;
+      height: 9px;
+      border-inline: 2px solid currentColor;
+      box-sizing: border-box;
+    }
+
+    .icon::after {
+      border-block: 5px solid transparent;
+      border-left: 8px solid currentColor;
+      margin-left: 2px;
+      opacity: 0;
+      scale: .65;
+    }
+
+    button[data-paused] .icon::before { opacity: 0; scale: .65; }
+    button[data-paused] .icon::after { opacity: 1; scale: 1; }
+
+    figure {
+      margin: 0;
+      padding: clamp(4px, .65vw, 8px);
+      border: 1px solid #d5cfc0;
+      background: #fffaf0;
+      box-shadow: 0 16px 40px -28px #60452c70, 0 3px 9px -6px #60452c54;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 1160 / 660;
+      background: #e3e9cf;
+      outline: 1px solid rgb(0 0 0 / .1);
+      outline-offset: -1px;
+    }
+
+    @media (max-width: 620px) {
+      canvas { aspect-ratio: 4 / 3; }
+      h1 { letter-spacing: .035em; }
+    }
+
+    @media (max-width: 450px) {
+      canvas { aspect-ratio: 1.06; }
+    }
+
+    @media (max-width: 360px) {
+      header { gap: 8px; }
+      button { gap: 5px; padding-inline: 10px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      button, .icon::before, .icon::after { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>鹈鹕骑单车</h1>
+      <button id="motion" type="button" aria-controls="scene" hidden>
+        <span class="icon" aria-hidden="true"></span>
+        <span id="motion-label">暂停动画</span>
+      </button>
+    </header>
+    <figure>
+      <canvas id="scene" width="1160" height="660" role="img"
+        aria-label="一只长着橙黄色长嘴的白鹈鹕，骑着红色自行车经过阳光下的海岸。">
+        一只白鹈鹕骑着红色自行车沿海岸前行。
+      </canvas>
+    </figure>
+    <noscript><p>启用 JavaScript 即可查看插画。</p></noscript>
+  </main>
+
+  <script>
+    const canvas = document.querySelector('#scene');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const motion = document.querySelector('#motion');
+    const motionLabel = document.querySelector('#motion-label');
+    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+    const width = 1160;
+    const height = 660;
+    const tau = Math.PI * 2;
+    const ink = '#263d3e';
+    const cream = '#fff6de';
+    const rear = { x: 417, y: 493 };
+    const front = { x: 751, y: 493 };
+    const crank = { x: 564, y: 487 };
+    const paths = new Map();
+
+    function painter(context) {
+      context.lineCap = 'round';
+      context.lineJoin = 'round';
+
+      function paint(path, fill, stroke, lineWidth) {
+        if (fill) {
+          context.fillStyle = fill;
+          context.fill(path);
+        }
+        if (stroke) {
+          context.strokeStyle = stroke;
+          context.lineWidth = lineWidth;
+          context.stroke(path);
+        }
+      }
+
+      return {
+        shape(commands, fill, stroke, lineWidth = 2) {
+          if (!paths.has(commands)) paths.set(commands, new Path2D(commands));
+          paint(paths.get(commands), fill, stroke, lineWidth);
+        },
+        ellipse(x, y, rx, ry, fill, stroke, lineWidth = 2, angle = 0) {
+          const path = new Path2D();
+          path.ellipse(x, y, rx, ry, angle, 0, tau);
+          paint(path, fill, stroke, lineWidth);
+        },
+        line(x1, y1, x2, y2, color, lineWidth) {
+          context.beginPath();
+          context.moveTo(x1, y1);
+          context.lineTo(x2, y2);
+          context.lineWidth = lineWidth;
+          context.strokeStyle = color;
+          context.stroke();
+        }
+      };
+    }
+
+    function randomSource(seed) {
+      return () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed / 4294967296;
+      };
+    }
+
+    function makeLayer(draw) {
+      const layer = document.createElement('canvas');
+      const density = Math.min(window.devicePixelRatio || 1, 1.5);
+      layer.width = Math.round(width * density);
+      layer.height = Math.round(height * density);
+      const context = layer.getContext('2d');
+      context.scale(layer.width / width, layer.height / height);
+      draw(context, painter(context));
+      return layer;
+    }
+
+    function drawLandscape(context, { shape, ellipse, line }) {
+      const sky = context.createLinearGradient(0, 0, 0, 380);
+      sky.addColorStop(0, '#b9d7ce');
+      sky.addColorStop(1, '#f1e8c8');
+      context.fillStyle = sky;
+      context.fillRect(0, 0, width, 394);
+
+      ellipse(287, 218, 123, 123, '#edac59');
+      ellipse(286, 216, 117, 117, '#f2b763');
+      shape('M180 251 Q239 249 270 253 T390 251 M184 265 Q278 258 388 265',
+        null, '#f7c57d', 2);
+      shape('M26 157 Q67 146 101 151 Q123 121 149 128 Q169 130 179 145 Q200 138 217 154 Q246 156 257 166 Q185 170 113 166 Q62 169 26 165 Z',
+        '#f6efda');
+      shape('M822 105 Q856 97 880 101 Q894 80 914 82 Q936 80 951 97 Q976 81 1001 108 Q1048 105 1068 122 Q1005 125 955 122 Q892 122 822 119 Z',
+        '#eef1dc');
+      shape('M1007 216 Q1028 204 1054 209 Q1072 189 1096 202 Q1115 200 1132 218 Q1087 230 1007 225 Z',
+        '#f2edd5');
+
+      shape('M885 211 Q899 201 911 211 Q920 200 933 205 M941 188 Q949 180 959 185 Q964 177 974 178 M975 219 Q982 215 989 221 Q995 215 1003 217',
+        null, '#527974', 2.5);
+
+      const sea = context.createLinearGradient(0, 345, 0, 548);
+      sea.addColorStop(0, '#80b6aa');
+      sea.addColorStop(1, '#399b98');
+      context.fillStyle = sea;
+      context.fillRect(0, 344, width, 244);
+      shape('M0 345 Q192 341 371 345 Q609 349 827 343 Q1022 340 1160 345',
+        null, '#d9e2c7', 2.5);
+      shape('M797 363 Q885 354 918 337 Q954 302 990 311 Q1011 315 1037 294 Q1069 273 1092 286 Q1129 294 1160 269 V365 Z',
+        '#83a89a');
+      shape('M918 363 Q963 346 1005 345 Q1034 344 1075 320 Q1114 296 1160 314 V364 Z',
+        '#67968b');
+      shape('M0 366 Q132 358 241 366 T474 365 M743 376 Q913 371 1160 376 M0 396 Q131 389 260 396 T487 393 M785 420 Q1009 409 1160 415 M12 462 Q143 453 296 459 M837 472 Q987 460 1160 465',
+        null, '#a7cfc0', 2);
+      shape('M61 415 H164 M178 415 H222 M833 390 H914 M943 390 H1002 M894 441 H994 M1013 441 H1073 M51 440 H87 M104 441 H187',
+        null, '#cbdfca', 1.8);
+
+      shape('M157 389 L176 350 Q183 372 195 389 Z', '#f4e8c9');
+      shape('M145 393 Q170 398 206 392 L198 401 H155 Z', '#3f7770');
+      line(176, 350, 176, 394, '#5d7d70', 1.4);
+      shape('M125 405 Q167 408 221 404', null, '#d0e2c9', 1.6);
+
+      shape('M0 523 Q171 500 326 516 Q609 536 782 517 Q966 492 1160 503 V660 H0 Z',
+        '#99ad78');
+      shape('M0 541 Q151 520 343 536 Q583 558 803 537 Q1012 515 1160 529 V660 H0 Z',
+        '#f3d49c');
+      shape('M0 566 Q162 548 343 561 Q568 580 798 557 Q981 539 1160 550',
+        null, '#f8e1af', 4);
+      shape('M0 623 Q178 602 355 624 Q610 644 793 623 Q969 598 1160 609 V660 H0 Z',
+        '#e9bf83');
+      shape('M0 641 Q199 628 358 642 Q589 657 782 641 Q981 623 1160 636 V660 H0 Z',
+        '#d6ad76');
+
+      const random = randomSource(11);
+      for (let i = 0; i < 180; i++) {
+        const x = random() * width;
+        const y = 570 + random() * 90;
+        const length = 1 + random() * 7;
+        line(x, y, x + length, y - .5, i % 3 ? '#d3aa76' : '#f9e2ae', 1);
+      }
+    }
+
+    function drawPlants(context, { shape, ellipse }) {
+      const plants = [
+        [32, 657, 1.25, -1], [87, 645, .86, 1], [151, 662, .78, -1],
+        [1014, 652, .83, -1], [1093, 663, 1.33, 1], [1150, 665, 1.06, -1]
+      ];
+      for (const [x, y, size, direction] of plants) {
+        context.save();
+        context.translate(x, y);
+        context.scale(size * direction, size);
+        shape('M1 6 Q-7-25-28-50 M4 3 Q5-38 26-69 M-2 1 Q-5-34-7-64',
+          null, '#526e57', 2.5);
+        shape('M-9-25 Q-28-28-40-45 Q-22-44-9-25 Z M6-29 Q11-50 31-52 Q24-35 6-29 Z M-5-13 Q-25-12-34-23 Q-19-27-5-13 Z M-6-40 Q-19-47-22-61 Q-9-57-6-40 Z M9-16 Q21-19 32-31 Q17-32 9-16 Z',
+          '#708462');
+        shape('M-7-63 Q-14-72-6-80 Q1-72-7-63 Z M26-68 Q26-78 34-81 Q35-72 26-68 Z',
+          '#a26e4f');
+        context.restore();
+      }
+
+      for (const [x, y, lean] of [[68, 632, -11], [117, 650, 10], [1060, 654, 8], [1117, 650, -9]]) {
+        context.save();
+        context.translate(x, y);
+        context.rotate(lean * Math.PI / 180);
+        shape('M1 6 Q5-17 0-35 M2-14 Q-9-25-16-20 Q-12-10 2-14 Z M3-21 Q17-31 20-25 Q12-17 3-21 Z',
+          '#748661', '#657a56', 1.5);
+        for (let petal = 0; petal < 5; petal++) {
+          const angle = petal * tau / 5;
+          ellipse(5 * Math.cos(angle), -37 + 5 * Math.sin(angle), 5, 3.1, cream, null, 0, angle);
+        }
+        ellipse(0, -37, 2.8, 2.8, '#cc8850');
+        context.restore();
+      }
+    }
+
+    function drawGrain(context) {
+      const tile = document.createElement('canvas');
+      tile.width = tile.height = 180;
+      const speckle = tile.getContext('2d');
+      const random = randomSource(627);
+
+      for (let i = 0; i < 4700; i++) {
+        const x = Math.floor(random() * tile.width);
+        const y = Math.floor(random() * tile.height);
+        speckle.fillStyle = i % 2 ? '#fff9df32' : '#233f3822';
+        speckle.fillRect(x, y, random() > .92 ? 2 : 1, 1);
+      }
+
+      context.fillStyle = context.createPattern(tile, 'repeat');
+      context.fillRect(0, 0, width, height);
+    }
+
+    function drawBird(_context, { shape, ellipse }) {
+      // The far wing reaches to the higher end of the handlebar.
+      shape('M557 260 C597 260 642 277 674 299 L719 320 Q728 324 723 332 Q719 339 708 334 L652 317 Q602 318 566 300 Z',
+        '#bdc8b6', ink, 3.3);
+      shape('M652 317 Q676 316 702 329', null, '#8a9d8e', 2.2);
+
+      // Pelicans carry the bill forward of a folded neck.
+      shape('M704 165 C694 145 682 133 659 131 C625 127 605 148 600 172 C594 194 607 216 596 230 C584 247 556 244 522 247 C476 249 435 272 405 284 Q385 291 365 284 Q372 300 392 309 L374 313 Q404 330 441 325 C469 345 508 354 550 348 C599 341 636 320 647 286 C656 260 647 233 637 213 C631 200 634 194 643 199 C663 212 690 208 704 194 Q713 179 704 165 Z',
+        '#fff3d7', ink, 4);
+      shape('M389 310 Q422 308 446 296 Q495 329 551 319 Q610 313 635 279 C632 316 598 339 550 346 C506 353 468 342 442 324 Q412 329 381 314 Z',
+        '#e6d9b8');
+      shape('M602 172 Q610 191 619 206 C629 231 619 259 604 278 C632 269 643 246 636 219 Q623 195 631 184 Z',
+        '#e7d9b8');
+      shape('M634 143 Q648 133 673 140 M416 300 Q430 298 444 292 M432 322 Q448 320 455 324',
+        null, '#b8ad91', 2.2);
+
+      // Throat pouch, upper bill and its small hooked tip.
+      shape('M681 181 C735 182 814 186 879 187 Q893 188 888 196 C871 212 812 225 765 236 C729 245 702 238 688 224 Q675 210 676 192 Z',
+        '#e79b60', ink, 3.5);
+      shape('M686 192 C722 210 796 208 867 193 C817 214 761 233 730 230 Q701 228 686 209 Z',
+        '#f6be7f');
+      shape('M679 173 C725 176 784 179 831 180 L879 181 Q893 181 892 189 Q890 195 879 194 L828 196 Q752 204 690 193 Q677 190 673 181 Z',
+        '#f4b35d', ink, 3.4);
+      shape('M871 182 Q894 179 892 189 Q891 196 881 195 L866 194 Q873 190 871 182 Z',
+        '#cd6a4c');
+      shape('M703 181 Q762 188 849 185 M708 216 Q728 227 762 221',
+        null, '#ffe1a2', 2.2);
+      shape('M707 183 L714 184', null, '#9f593e', 2);
+
+      ellipse(666, 170, 10.5, 11.5, '#eab88a');
+      ellipse(668, 170, 5.8, 6.8, ink);
+      ellipse(670, 168, 1.85, 1.85, '#fff8dc');
+      shape('M656 159 Q664 154 671 157', null, '#7d795c', 2);
+
+      // Folded flight feathers taper backward from the near shoulder.
+      shape('M595 263 C574 243 545 249 516 260 Q480 272 441 291 Q465 293 481 292 L455 308 Q480 311 504 302 L487 319 Q521 318 546 306 Q581 299 602 282 Z',
+        '#f7ecd0', ink, 3.3);
+      shape('M457 308 Q478 299 497 299 Q486 308 487 318 Q519 315 544 305 C524 305 515 298 519 290 Q486 299 457 308 Z',
+        '#afbaa6');
+      shape('M480 291 Q514 289 536 275 M505 302 Q530 297 549 286 M533 309 Q552 304 566 294',
+        null, '#a5aa92', 2.1);
+
+      shape('M571 257 C591 247 608 257 627 276 Q656 305 682 315 Q700 321 707 329 Q715 342 705 346 Q699 349 688 342 Q660 340 631 324 C607 314 588 305 573 292 Q556 278 571 257 Z',
+        '#fff4d8', ink, 3.4);
+      shape('M583 286 C614 313 656 331 682 334 Q693 335 703 342 Q703 346 696 344 L687 341 Q645 337 611 314 Q592 303 583 286 Z',
+        '#e5d9bb');
+      shape('M690 327 Q698 331 701 337', null, '#a39e83', 1.8);
+    }
+
+    const landscape = makeLayer(drawLandscape);
+    const foliage = makeLayer(drawPlants);
+    const bird = makeLayer(drawBird);
+    const grain = makeLayer(drawGrain);
+    const { shape, ellipse, line } = painter(ctx);
+
+    function drawWheel(wheel, angle) {
+      const { x, y } = wheel;
+      ellipse(x, y, 103, 103, null, ink, 13);
+      ellipse(x, y, 97, 97, null, '#e7c797', 3.5);
+      ellipse(x, y, 93.5, 93.5, null, '#4d6560', 2.3);
+
+      for (let spoke = 0; spoke < 16; spoke++) {
+        const direction = angle + spoke * tau / 16;
+        const anchor = direction + (spoke % 2 ? .31 : -.31);
+        line(x + 10 * Math.cos(anchor), y + 10 * Math.sin(anchor),
+          x + 92 * Math.cos(direction), y + 92 * Math.sin(direction), '#526a63', 1.5);
+      }
+
+      const valve = angle + .3;
+      line(x + 83 * Math.cos(valve), y + 83 * Math.sin(valve),
+        x + 92 * Math.cos(valve), y + 92 * Math.sin(valve), ink, 3);
+      ellipse(x, y, 10, 10, '#e5be8e', ink, 3);
+    }
+
+    function pedalAt(angle) {
+      return { x: crank.x + 36 * Math.cos(angle), y: crank.y + 36 * Math.sin(angle) };
+    }
+
+    function drawLeg(pedal, hipX, hipY, bend, far) {
+      const shin = Math.sin(bend) * 13;
+      const kneeX = hipX + 37 + shin;
+      const kneeY = hipY + (pedal.y - hipY) * .47;
+      const legWidth = far ? 10 : 12;
+      const legColor = far ? '#c47b4d' : '#ecaa63';
+
+      ctx.beginPath();
+      ctx.moveTo(hipX, hipY);
+      ctx.quadraticCurveTo(kneeX + 6, kneeY - 10, kneeX, kneeY + 5);
+      ctx.quadraticCurveTo(kneeX - 5, kneeY + 17, pedal.x - 8, pedal.y - 7);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = legWidth + 4;
+      ctx.stroke();
+      ctx.strokeStyle = legColor;
+      ctx.lineWidth = legWidth;
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(pedal.x, pedal.y);
+      shape('M-12-1 Q-15-9-8-12 Q3-10 11-9 Q19-10 20-5 Q21 0 15 1 H-8 Z',
+        legColor, ink, 2.4);
+      shape('M9-6 L15-5 M7-3 L15-2', null, '#995d43', 1.3);
+      ctx.restore();
+    }
+
+    function drawPedal(pedal, far) {
+      line(crank.x, crank.y, pedal.x, pedal.y, ink, far ? 6 : 8);
+      line(crank.x, crank.y, pedal.x, pedal.y, '#cbb69a', far ? 2 : 3.3);
+      line(pedal.x - 13, pedal.y + 2, pedal.x + 15, pedal.y + 2, ink, 5.5);
+    }
+
+    function drawBike() {
+      // Dark outlines show through between the painted tubes.
+      const frame = 'M417 493 L495 371 L693 375 L564 487 L417 493 M495 371 L564 487';
+      shape(frame, null, ink, 15);
+      shape(frame, null, '#d9634b', 9.5);
+      shape('M421 486 L496 375 L686 378 M499 378 L561 480',
+        null, '#f2916c', 2.4);
+      shape('M689 364 L708 418 Q717 457 751 493', null, ink, 15);
+      shape('M689 364 L708 418 Q717 457 751 493', null, '#d9634b', 9);
+      shape('M693 371 L711 422 Q720 451 744 480', null, '#f69975', 2.4);
+      shape('M691 368 L681 345 Q679 335 690 332 L715 332',
+        null, ink, 10);
+      shape('M691 367 L682 345 Q679 335 690 332 L713 332',
+        null, '#a0b6a8', 4.3);
+      line(706, 332, 724, 332, ink, 9);
+      shape('M697 355 Q726 365 721 389', null, '#52635a', 2);
+      shape('M495 369 L485 340', null, ink, 9.5);
+      shape('M495 369 L485 340', null, '#adb7a3', 4);
+      shape('M455 338 Q461 329 481 332 Q505 337 524 333 Q532 333 530 340 Q527 349 505 348 L471 345 Q458 345 455 338 Z',
+        '#334a48', ink, 3);
+      shape('M463 337 Q474 335 486 338', null, '#779185', 2);
+
+      shape('M416 484 L563 464 C579 463 590 474 590 487 C590 502 578 511 564 510 L417 503 Q404 503 405 495 Q405 487 416 484 Z',
+        null, '#3e524d', 2.4);
+      ellipse(crank.x, crank.y, 23, 23, '#d9c3a0', ink, 3.6);
+      ellipse(crank.x, crank.y, 15, 15, null, '#7f8b78', 2.2);
+      ellipse(rear.x, rear.y, 4, 4, '#f5d6a0', ink, 1.6);
+      ellipse(front.x, front.y, 5, 5, '#f5d6a0', ink, 1.6);
+    }
+
+    let phase = 1.05;
+    let playing = !reducedMotion.matches;
+    let frameId = 0;
+    let lastTime = null;
+
+    function render() {
+      const scale = Math.max(canvas.width / width, canvas.height / height);
+      ctx.setTransform(scale, 0, 0, scale,
+        (canvas.width - width * scale) / 2, (canvas.height - height * scale) / 2);
+      ctx.drawImage(landscape, 0, 0, width, height);
+
+      ellipse(588, 602, 292, 15, '#a27f5960');
+      ellipse(rear.x, 597, 47, 5.5, '#8a6e4b72');
+      ellipse(front.x, 597, 47, 5.5, '#8a6e4b72');
+
+      const bob = Math.sin(phase * 2) * 1.55;
+      const farPedal = pedalAt(phase + Math.PI);
+      const nearPedal = pedalAt(phase);
+      drawWheel(rear, phase * 2);
+      drawWheel(front, phase * 2);
+      drawPedal(farPedal, true);
+      drawLeg(farPedal, 511, 334 + bob, phase + Math.PI, true);
+      drawBike();
+      drawPedal(nearPedal, false);
+      drawLeg(nearPedal, 529, 335 + bob, phase, false);
+      ellipse(crank.x, crank.y, 6.5, 6.5, ink);
+      ellipse(crank.x, crank.y, 2.5, 2.5, '#f4d7a6');
+
+      ctx.drawImage(bird, 0, bob, width, height);
+      ctx.drawImage(foliage, 0, 0, width, height);
+      ctx.drawImage(grain, 0, 0, width, height);
+    }
+
+    function resize() {
+      const bounds = canvas.getBoundingClientRect();
+      const density = Math.min(devicePixelRatio || 1, 2);
+      const pixelWidth = Math.max(1, Math.round(bounds.width * density));
+      const pixelHeight = Math.max(1, Math.round(bounds.height * density));
+      if (pixelWidth !== canvas.width || pixelHeight !== canvas.height) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+      }
+      render();
+    }
+
+    function animate(time) {
+      if (lastTime !== null) phase = (phase + Math.min(time - lastTime, 32) * .0036) % tau;
+      lastTime = time;
+      render();
+      frameId = requestAnimationFrame(animate);
+    }
+
+    function setPlaying(value) {
+      if (frameId) cancelAnimationFrame(frameId);
+      playing = value;
+      frameId = 0;
+      lastTime = null;
+      motion.toggleAttribute('data-paused', !playing);
+      motionLabel.textContent = playing ? '暂停动画' : '播放动画';
+      if (playing) frameId = requestAnimationFrame(animate);
+    }
+
+    motion.addEventListener('click', () => setPlaying(!playing));
+    reducedMotion.addEventListener('change', (event) => setPlaying(!event.matches));
+    new ResizeObserver(resize).observe(canvas);
+    resize();
+    setPlaying(playing);
+    motion.hidden = false;
+  </script>
+</body>
+</html>

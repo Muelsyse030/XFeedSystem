@@ -39,6 +39,33 @@ services:
     networks:
       - backend
 
+  # ---- Worker ----
+  worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["xfeed-worker"]
+    restart: always
+    stop_grace_period: 30s
+    environment:
+      CONFIG_PATH: /etc/xfeed/configs
+      XFEED_MYSQL_DSN: ${XFEED_MYSQL_DSN}
+      XFEED_REDIS_ADDR: ${XFEED_REDIS_ADDR:-redis:6379}
+      XFEED_REDIS_PASSWORD: ${XFEED_REDIS_PASSWORD:-}
+      XFEED_MEILISEARCH_HOST: ${XFEED_MEILISEARCH_HOST:-http://meilisearch:7700}
+      XFEED_MEILISEARCH_API_KEY: ${XFEED_MEILISEARCH_API_KEY}
+      XFEED_WORKER_RELAY_ENABLED: "true"
+      XFEED_COS_ENABLE: "false"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_started
+    networks:
+      - backend
+
   # ---- MySQL ----
   mysql:
     image: mysql:8.0
