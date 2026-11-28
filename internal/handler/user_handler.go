@@ -197,6 +197,7 @@ func (h *UserHandler) Follow(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+
 	err := h.userService.Follow(ctx, req.User_id, req.Follow_id)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
