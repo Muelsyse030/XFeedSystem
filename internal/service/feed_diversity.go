@@ -2,10 +2,8 @@ package service
 
 import "sort"
 
-const FeedCandidateLimit = 1000
-
-// DiversityParams 控制多样性强度，全部可调。
-type DiversityParams struct {
+// legacyDiversityParams 控制多样性强度，全部可调。
+type legacyDiversityParams struct {
 	MaxPerAuthor      int     // 同一作者最多出现几条
 	AuthorPenalty     float64 // 已选作者的其余候选，每被撞一次乘一次衰减
 	TopicPenalty      float64 // 与已选内容同话题的候选衰减
@@ -13,8 +11,8 @@ type DiversityParams struct {
 	SkipLimitAuthorID int64   // 该作者不参与上限限制（自己的笔记不限量）
 }
 
-func DefaultDiversityParams() DiversityParams {
-	return DiversityParams{
+func defaultLegacyDiversityParams() legacyDiversityParams {
+	return legacyDiversityParams{
 		MaxPerAuthor:  2,
 		AuthorPenalty: 0.35,
 		TopicPenalty:  0.7,
@@ -22,7 +20,7 @@ func DefaultDiversityParams() DiversityParams {
 	}
 }
 
-func diverseRank(candidates []scoredFeedItem, topicsByNote map[int64][]int64, typesByNote map[int64]int8, p DiversityParams) []scoredFeedItem {
+func legacyDiverseRank(candidates []scoredFeedItem, topicsByNote map[int64][]int64, typesByNote map[int64]int8, p legacyDiversityParams) []scoredFeedItem {
 	if len(candidates) <= 1 {
 		return candidates
 	}
@@ -97,4 +95,69 @@ func powf(base float64, exp int) float64 {
 		r *= base
 	}
 	return r
+}
+
+// DiversityParams describes the sliding window used by the V2 ranking.
+type DiversityParams struct {
+	Window        int
+	TopicPenalty  float64
+	TypePenalty   float64
+	CurrentUserID int64
+}
+
+// diverseRank expects candidates in descending score order.
+func diverseRank(candidates []scoredFeedItem, p DiversityParams) []scoredFeedItem {
+	out := make([]scoredFeedItem, 0, len(candidates))
+	authors := make(map[int64]int)
+	topics := make(map[int64]int)
+	types := make(map[int8]int)
+	// The new item is part of the window, so compare with the preceding Window-1 items.
+	preceding := max(0, p.Window-1)
+	next := make([]int, len(candidates))
+	for i := range next {
+		next[i] = i + 1
+	}
+	for head := 0; head < len(candidates); {
+		best, beforeBest := head, -1
+		found := false
+		bestScore := 0.0
+		for i, previous := head, -1; i < len(candidates); previous, i = i, next[i] {
+			candidate := candidates[i]
+			// Multiplicative penalties cannot improve a nonnegative base score.
+			if found && candidate.Score <= bestScore && candidate.Score >= 0 {
+				break
+			}
+			if candidate.AuthorID != p.CurrentUserID && authors[candidate.AuthorID] > 0 {
+				continue
+			}
+			score := candidate.Score * powf(p.TypePenalty, types[candidate.Type])
+			for _, topicID := range candidate.Topics {
+				score *= powf(p.TopicPenalty, topics[topicID])
+			}
+			if !found || score > bestScore {
+				best, beforeBest, bestScore, found = i, previous, score, true
+			}
+		}
+		chosen := candidates[best]
+		if beforeBest < 0 {
+			head = next[best]
+		} else {
+			next[beforeBest] = next[best]
+		}
+		out = append(out, chosen)
+		authors[chosen.AuthorID]++
+		types[chosen.Type]++
+		for _, topicID := range chosen.Topics {
+			topics[topicID]++
+		}
+		if len(out) > preceding {
+			expired := out[len(out)-1-preceding]
+			authors[expired.AuthorID]--
+			types[expired.Type]--
+			for _, topicID := range expired.Topics {
+				topics[topicID]--
+			}
+		}
+	}
+	return out
 }

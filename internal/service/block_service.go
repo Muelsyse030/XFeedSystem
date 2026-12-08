@@ -42,8 +42,10 @@ func (s *BlockService) Block(ctx context.Context, userID, blockedID int64) error
 		safeGo(func() {
 			_ = s.cache.InvalidateFeedEngineForUser(context.Background(), userID)
 			_ = s.cache.InvalidateFeedEngineForUser(context.Background(), blockedID)
-			_ = s.cache.InvalidateFeedRawForUser(context.Background(), userID)
-			_ = s.cache.InvalidateFeedRawForUser(context.Background(), blockedID)
+			if !ForYouV2Enabled() {
+				_ = s.cache.InvalidateFeedRawForUser(context.Background(), userID)
+				_ = s.cache.InvalidateFeedRawForUser(context.Background(), blockedID)
+			}
 		})
 	}
 	return nil
@@ -59,8 +61,10 @@ func (s *BlockService) Unblock(ctx context.Context, userID, blockedID int64) err
 		safeGo(func() {
 			_ = s.cache.InvalidateFeedEngineForUser(context.Background(), userID)
 			_ = s.cache.InvalidateFeedEngineForUser(context.Background(), blockedID)
-			_ = s.cache.InvalidateFeedRawForUser(context.Background(), userID)
-			_ = s.cache.InvalidateFeedRawForUser(context.Background(), blockedID)
+			if !ForYouV2Enabled() {
+				_ = s.cache.InvalidateFeedRawForUser(context.Background(), userID)
+				_ = s.cache.InvalidateFeedRawForUser(context.Background(), blockedID)
+			}
 		})
 	}
 	return nil

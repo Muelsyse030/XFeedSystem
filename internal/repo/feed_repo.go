@@ -297,6 +297,12 @@ func (r *GormFeedRepo) CountHidesByType(ctx context.Context, userID int64) (map[
 	return out, nil
 }
 
+func (r *GormFeedRepo) ListFeedHides(ctx context.Context, userID int64) ([]model.FeedHide, error) {
+	var rows []model.FeedHide
+	err := r.db.WithContext(ctx).Select("note_id", "type").Where("user_id = ?", userID).Find(&rows).Error
+	return rows, err
+}
+
 func (r *GormFeedRepo) GetHiddenNoteIDs(ctx context.Context, userID int64) ([]int64, error) {
 	//TODO implement me
 	var ids []int64

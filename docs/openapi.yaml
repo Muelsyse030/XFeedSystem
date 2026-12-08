@@ -249,7 +249,7 @@ paths:
       tags: [feed]
       summary: Feed 流（推荐 / 关注）
       description: |
-        - `type=foryou`：可不传 Token；传合法 Token 时中间件会写入用户信息（便于后续扩展）。
+        - `type=foryou`：可不传 Token；传有效 Token 时启用个性化推荐与会话快照。
         - `type=following`：必须 `Authorization: Bearer`。
       parameters:
         - name: type
@@ -262,7 +262,11 @@ paths:
           in: query
           schema:
             type: string
-            description: "<published_at_unix>_<note_id>，首次可省略"
+            description: |
+              不透明游标，首次可省略，翻页原样回传上一页的 next_cursor。
+              For You V2 将旧格式、非法或跨登录状态的游标视为空游标。
+              主动刷新推荐流可传 u1.new.1.0；此保留值不用于普通翻页。
+              next_cursor 为空表示本次浏览结束。
         - name: limit
           in: query
           schema:
@@ -280,7 +284,7 @@ paths:
         "401":
           description: following 且未登录
         "500":
-          description: 服务端错误（含游标解析失败等）
+          description: 服务端错误（关注流游标解析失败也可能返回此状态）
 
   /notes/{id}/like:
     post:

@@ -132,7 +132,7 @@ func main() {
 }
 
 // feedHandler 维护 Feed 打分 ZSET：note.created/updated 与互动事件 → 重算单条分数；
-// note.deleted → 移除。ZSET 变了再失效页字节缓存。
+// note.deleted → 移除。回退到旧推荐流时继续清理旧的页缓存。
 // 为什么 feed 也要消费互动事件：打分公式里 like/favorite/comment 计数会变，
 // 分数不重算 Feed 就不更新（这正是当前 API 里 invalidateNoteFeed 干的事）。
 func feedHandler(feed *service.FeedService, fanout *service.FollowingFanoutService, rc *cache.RedisCache) queue.Handler {
@@ -145,8 +145,10 @@ func feedHandler(feed *service.FeedService, fanout *service.FollowingFanoutServi
 			if err := fanout.HandleNoteCreated(ctx, p); err != nil {
 				return err
 			}
-			// 候选集合变化:全局失效,让新笔记尽快出现在所有人首页
-			return rc.InvalidateFeedRawAll(ctx)
+			if !service.ForYouV2Enabled() {
+				return rc.InvalidateFeedRawAll(ctx)
+			}
+			return nil
 		case events.NoteUpdated:
 			if err := feed.UpsertNoteScore(ctx, p.NoteID); err != nil {
 				return err
@@ -159,17 +161,26 @@ func feedHandler(feed *service.FeedService, fanout *service.FollowingFanoutServi
 			if err := fanout.HandleNoteDeleted(ctx, p); err != nil {
 				return err
 			}
-			return rc.InvalidateFeedRawAll(ctx)
+			if !service.ForYouV2Enabled() {
+				return rc.InvalidateFeedRawAll(ctx)
+			}
+			return nil
 		case events.UserFollowed:
 			if err := fanout.HandleUserFollowed(ctx, p); err != nil {
 				return err
 			}
-			return rc.InvalidateFeedRawForUser(ctx, p.ActorID)
+			if !service.ForYouV2Enabled() {
+				return rc.InvalidateFeedRawForUser(ctx, p.ActorID)
+			}
+			return nil
 		case events.UserUnfollowed:
 			if err := fanout.HandleUserUnfollowed(ctx, p); err != nil {
 				return err
 			}
-			return rc.InvalidateFeedRawForUser(ctx, p.ActorID)
+			if !service.ForYouV2Enabled() {
+				return rc.InvalidateFeedRawForUser(ctx, p.ActorID)
+			}
+			return nil
 		default:
 			return nil
 		}
