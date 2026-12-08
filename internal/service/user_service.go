@@ -155,7 +155,9 @@ func (s *UserService) Unfollow(ctx context.Context, userID int64, followID int64
 		key := cache.FollowingIDsKey(userID)
 		_ = s.cache.SRem(ctx, key, followID)
 		_ = s.cache.Set(ctx, cache.FollowingIDsFlagKey(userID), "1", 30*time.Minute)
-		_ = s.cache.InvalidateFeedRawForUser(ctx, userID)      // foryou 页
+		if !ForYouV2Enabled() {
+			_ = s.cache.InvalidateFeedRawForUser(ctx, userID)
+		}
 		_ = s.cache.InvalidateFollowingRawForUser(ctx, userID) // following 页
 	}
 	return nil

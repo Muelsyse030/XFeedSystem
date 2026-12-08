@@ -79,14 +79,10 @@ JWT 特征：
 - 首次请求建议 `cursor=0`
 
 #### Feed `/feed`（`type=foryou` 与 `type=following` 共用）
-- 使用字符串游标 `cursor`
-- 编码格式：`<published_at_unix>_<note_id>`，例如 `1710000000_123`
-- 查询逻辑：
-  - `published_at < cursor.published_at`
-  - 或 `published_at = cursor.published_at 且 id < cursor.id`
-- 排序：`published_at DESC, id DESC`
-- `limit` 允许范围 `1~50`，否则后端强制为 `10`
-- `type=following` 时必须携带有效 JWT；`type=foryou` 可不鉴权（可选 Token 仅用于中间件写入用户信息）
+- `cursor` 是不透明字符串，分页时原样回传 `data.next_cursor`；空 `next_cursor` 表示本次浏览结束。
+- `type=foryou` 默认使用 V2。登录用户在同一快照内按固定顺序翻页；重复首页请求在 3 秒内可能复用快照。匿名用户按随机顺序浏览。旧格式、非法或跨登录状态的游标按空游标处理。
+- `type=following` 使用独立的时间倒序游标，必须携带有效 JWT；`type=foryou` 登录可选，登录后启用个性化推荐。
+- `limit` 允许范围 `1~50`，超出范围时后端强制为 `10`。
 
 #### 我的收藏 `/me/favorites`
 - 使用整型游标 `cursor`（基于 `note_favorites.id`）
@@ -943,10 +939,10 @@ curl -X DELETE 'http://127.0.0.1:8000/notes/3/comments/2' \
 
 ### `GET /feed`
 
-说明：获取 Feed；`type=foryou` 为推荐流，`type=following` 为「我关注的人」的动态。两种类型使用相同的字符串游标规则（见上文 2.3）。
+说明：获取 Feed；`type=foryou` 为推荐流，`type=following` 为「我关注的人」的动态。两种流均返回不透明字符串游标，不可混用。
 
 鉴权：
-- `type=foryou`：可不传 Token；若传合法 `Authorization`，中间件会解析并写入 `userID`（便于扩展）。
+- `type=foryou`：可不传 Token；若传合法 `Authorization`，中间件会解析并写入 `userID`以启用个性化推荐。
 - `type=following`：必须 `Bearer Token`。
 
 查询参数：
@@ -954,12 +950,17 @@ curl -X DELETE 'http://127.0.0.1:8000/notes/3/comments/2' \
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 |---|---|---|---|---|
 | type | string | 否 | foryou | `foryou` \| `following` |
-| cursor | string | 否 | 空 | 游标格式 `<unix_ts>_<id>` |
+| cursor | string | 否 | 空 | 首次请求留空，分页请原样回传上一页的 `next_cursor` |
 | limit | int | 否 | 10 | 每页条数；非法时回退为 `10`；`<=0` 或 `>50` 时强制为 `10` |
+
+推荐流 V2 游标行为：
+- 省略游标或传空值开启一次浏览；登录用户 3 秒内的重复请求可复用快照。客户端主动刷新推荐页可以传保留值 `u1.new.1.0`，绕过登录用户的复用窗口；普通翻页不要构造游标。
+- 旧格式、乱码、跨登录状态的游标按空游标处理；登录快照过期后重新排序，可能出现已经浏览过的内容。
+- `next_cursor` 为空表示结束。部分笔记被删除或过滤时，可能返回空 `items` 但仍有下一页。
 
 请求示例：
 - 推荐首次：`/feed?type=foryou&limit=10`
-- 推荐下一页：`/feed?type=foryou&cursor=1710000000_123&limit=10`
+- 推荐下一页：`/feed?type=foryou&cursor=<上一页的 next_cursor>&limit=10`
 - 关注流：`/feed?type=following&limit=10`（需 Token）
 
 成功响应：`200`（`message` 为小写 `ok`）
@@ -983,7 +984,7 @@ curl -X DELETE 'http://127.0.0.1:8000/notes/3/comments/2' \
         "published_at": "2026-03-20T10:00:00Z"
       }
     ],
-    "next_cursor": "1710000000_123"
+    "next_cursor": "u1.0123456789abcdef.1.10"
   }
 }
 ```

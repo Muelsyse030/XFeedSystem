@@ -72,6 +72,8 @@ type FeedService struct {
 	block     *BlockService
 	stats     *StatsService
 	following *FollowingFeedService
+	features  feedFeatureCache
+	anonPool  anonFeedPool
 }
 
 func NewFeedService(r *repo.GormFeedRepo, u *repo.GormUserRepo, c *cache.RedisCache, s *repo.SearchRepo, b *BlockService, st *StatsService) *FeedService {
@@ -80,7 +82,7 @@ func NewFeedService(r *repo.GormFeedRepo, u *repo.GormUserRepo, c *cache.RedisCa
 	return fs
 }
 
-func (s *FeedService) ListForYou(ctx context.Context, cursorStr string, limit int, currentUserID int64) (*FeedListResponse, error) {
+func (s *FeedService) listForYouLegacy(ctx context.Context, cursorStr string, limit int, currentUserID int64) (*FeedListResponse, error) {
 	// Feed 引擎：Redis ZSET 预计算打分，全部笔记参与排序，游标分页 O(log n)
 	cursorScore, cursorID, err := cursor.ParseScoreCursor(cursorStr)
 	if err != nil {
@@ -185,11 +187,6 @@ func (s *FeedService) getFeedPage(ctx context.Context, userID int64, cursorScore
 		return page[start:end], start, nil
 	}
 
-	key := cache.FeedEngineKey(0)
-	if err := s.ensureFeedEngine(ctx, key); err != nil {
-		return nil, 0, err
-	}
-
 	// 读时个性化参数
 	var followingSet map[int64]bool
 	var typePref map[int8]float64
@@ -222,32 +219,16 @@ func (s *FeedService) getFeedPage(ctx context.Context, userID int64, cursorScore
 		}
 	}
 
-	// 候选：按基础分倒序只取全局 Top N
-	limitCount := int64(-1)
-	if FeedCandidateLimit > 0 {
-		limitCount = int64(FeedCandidateLimit)
-	}
-	zs, err := s.cache.ZRevRangeByScore(ctx, key, "+inf", "-inf", 0, limitCount)
+	candidates, err := s.loadFeedCandidates(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
-	ids := make([]int64, 0, len(zs))
-	candidates := make([]scoredFeedItem, 0, len(zs))
-	for _, z := range zs {
-		member, ok := z.Member.(string)
-		if !ok {
-			continue
-		}
-		id, err := strconv.ParseInt(member, 10, 64)
-		if err != nil {
-			continue
-		}
-		score, _ := unfoldScore(int64(z.Score))
-		ids = append(ids, id)
-		candidates = append(candidates, scoredFeedItem{ID: id, Score: score, BaseScore: score})
-	}
 	if len(candidates) == 0 {
 		return []scoredFeedItem{}, start, nil
+	}
+	ids := make([]int64, 0, len(candidates))
+	for _, item := range candidates {
+		ids = append(ids, item.ID)
 	}
 
 	authorByNote, _ := s.repo.GetNoteAuthorIDs(ctx, ids)
@@ -313,9 +294,9 @@ func (s *FeedService) getFeedPage(ctx context.Context, userID int64, cursorScore
 	})
 
 	// Diversity：对全量候选池做多样性重排（O(N log N)，不再截断）
-	params := DefaultDiversityParams()
+	params := defaultLegacyDiversityParams()
 	params.SkipLimitAuthorID = userID
-	candidates = diverseRank(candidates, topicIDsByNote, typeByNote, params)
+	candidates = legacyDiverseRank(candidates, topicIDsByNote, typeByNote, params)
 
 	// 写回每用户排名缓存（score = 排名位置，10s TTL）
 	// Hide / Block / 关注变化会删除该 key，删除笔记由 GetByIDs 的 published 条件兜底
@@ -474,7 +455,7 @@ func (s *FeedService) getFollowingIDs(ctx context.Context, userID int64) ([]int6
 func (s *FeedService) getFollowedTopicIDs(ctx context.Context, userID int64) []int64 {
 	key := cache.FollowedTopicsKey(userID)
 	if s.cache != nil {
-		if ids, err := s.cache.SMembers(ctx, key); err == nil {
+		if ids, err := s.cache.SMembers(ctx, key); err == nil && len(ids) > 0 {
 			return ids
 		}
 	}
@@ -629,13 +610,19 @@ func (s *FeedService) RemoveNoteScore(ctx context.Context, noteID int64) error {
 	return s.cache.RemoveGlobalFeedNotes(ctx, cache.FeedEngineKey(0), noteID)
 }
 
-// 只重算 24h 内新笔记池
+// 重算仍处于时间衰减或新笔记保底期的笔记。
 func (s *FeedService) RescoreRecentNotes(ctx context.Context) error {
+	return s.rescoreRecentNotes(ctx, 0)
+}
+
+func (s *FeedService) rescoreRecentNotes(ctx context.Context, overlap time.Duration) error {
 	if s.cache == nil {
 		return nil
 	}
 
-	since := time.Now().Add(-DecayFreezeHours * time.Hour)
+	now := time.Now()
+	// Include notes crossing the boost cutoff between worker ticks.
+	since := now.Add(-max(DecayFreezeHours, NewNoteBoostHours)*time.Hour - overlap)
 	notes, err := s.repo.ListSince(ctx, since, 5000)
 	if err != nil {
 		return err
@@ -657,7 +644,6 @@ func (s *FeedService) RescoreRecentNotes(ctx context.Context) error {
 		}
 	}
 
-	now := time.Now()
 	scores := make(map[int64]int64, len(notes))
 	for _, note := range notes {
 		sc := baseScore(note, now, statsMap[note.ID])
@@ -676,13 +662,21 @@ func (s *FeedService) StartRescorer(ctx context.Context, interval time.Duration)
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		var lastRescore time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				_ = s.ReconcileFeedEngine(ctx)
-				_ = s.RescoreRecentNotes(ctx)
+				started := time.Now()
+				overlap := interval
+				if !lastRescore.IsZero() {
+					overlap = started.Sub(lastRescore)
+				}
+				if err := s.rescoreRecentNotes(ctx, overlap); err == nil {
+					lastRescore = started
+				}
 			}
 		}
 	}()
@@ -738,7 +732,10 @@ func (s *FeedService) Hide(ctx context.Context, userID int64, noteID int64) erro
 			strconv.FormatInt(int64(notes[0].Type), 10), 1)
 		_ = s.cache.Expire(ctx, cache.UserHideCountKey(userID), 30*time.Minute)
 	}
-	return s.cache.InvalidateFeedRawForUser(ctx, userID)
+	if s.cache != nil && !ForYouV2Enabled() {
+		return s.cache.InvalidateFeedRawForUser(ctx, userID)
+	}
+	return nil
 }
 
 func (s *FeedService) UndoHide(ctx context.Context, userID int64, noteID int64) error {
@@ -749,7 +746,10 @@ func (s *FeedService) UndoHide(ctx context.Context, userID int64, noteID int64) 
 		_ = s.cache.SRem(ctx, cache.UserHiddenKey(userID), noteID)
 		_ = s.cache.Delete(ctx, cache.UserHideCountKey(userID))
 	}
-	return s.cache.InvalidateFeedRawForUser(ctx, userID)
+	if s.cache != nil && !ForYouV2Enabled() {
+		return s.cache.InvalidateFeedRawForUser(ctx, userID)
+	}
+	return nil
 }
 
 func (s *FeedService) getTypePref(ctx context.Context, userID int64) map[int8]float64 {
@@ -821,8 +821,16 @@ func (s *FeedService) getHiddenData(ctx context.Context, userID int64) (map[int6
 }
 
 func (s *FeedService) getNotesByIDs(ctx context.Context, ids []int64) []*model.Note {
+	notes, err := s.loadNotesByIDs(ctx, ids)
+	if err != nil {
+		logger.Sugar.Errorf("getNotesByIDs db err: %v", err)
+	}
+	return notes
+}
+
+func (s *FeedService) loadNotesByIDs(ctx context.Context, ids []int64) ([]*model.Note, error) {
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	result := make([]*model.Note, 0, len(ids))
 	missIDs := make([]int64, 0, len(ids))
@@ -854,15 +862,14 @@ func (s *FeedService) getNotesByIDs(ctx context.Context, ids []int64) []*model.N
 	if len(missIDs) > 0 {
 		dbNotes, err := s.repo.GetByIDs(ctx, missIDs)
 		if err != nil {
-			logger.Sugar.Errorf("getNotesByIDs db err: %v", err)
-		} else {
+			return result, err
+		}
+		result = append(result, dbNotes...)
+		if s.cache != nil {
 			for _, n := range dbNotes {
-				result = append(result, n)
-				if s.cache != nil {
-					_ = s.cache.SetJSON(ctx, cache.FeedNoteKey(n.ID), n, 10*time.Minute)
-				}
+				_ = s.cache.SetJSON(ctx, cache.FeedNoteKey(n.ID), n, 10*time.Minute)
 			}
 		}
 	}
-	return result
+	return result, nil
 }

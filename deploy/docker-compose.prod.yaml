@@ -10,6 +10,7 @@ services:
       - "${API_PORT:-8000}:8000"
     environment:
       - CONFIG_PATH=/etc/xfeed/configs
+      - XFEED_FORYOU_V2=${XFEED_FORYOU_V2:-1}
       - XFEED_MYSQL_DSN=${XFEED_MYSQL_DSN}
       - XFEED_REDIS_ADDR=${XFEED_REDIS_ADDR:-redis:6379}
       - XFEED_REDIS_PASSWORD=${XFEED_REDIS_PASSWORD:-}
@@ -49,6 +50,7 @@ services:
     stop_grace_period: 30s
     environment:
       CONFIG_PATH: /etc/xfeed/configs
+      XFEED_FORYOU_V2: ${XFEED_FORYOU_V2:-1}
       XFEED_MYSQL_DSN: ${XFEED_MYSQL_DSN}
       XFEED_REDIS_ADDR: ${XFEED_REDIS_ADDR:-redis:6379}
       XFEED_REDIS_PASSWORD: ${XFEED_REDIS_PASSWORD:-}

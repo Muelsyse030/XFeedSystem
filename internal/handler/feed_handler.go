@@ -44,6 +44,15 @@ func (h *FeedHandler) List(c *gin.Context) {
 
 	switch feedType {
 	case "foryou":
+		if service.ForYouV2Enabled() {
+			feedList, err := h.feedService.ListForYou(c.Request.Context(), cursorStr, limit, currentUserID)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"code": 5001, "message": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": feedList})
+			return
+		}
 		// 首页/翻页：命中原始字节缓存时零序列化直接返回
 		cacheKey := ""
 		if h.cache != nil {
