@@ -37,6 +37,8 @@ type NoteRepo interface {
 	ListNoteVersions(ctx context.Context, noteID, cursor int64, limit int) ([]*model.NoteVersion, int64, error)
 	GetNoteVersion(ctx context.Context, id, noteID int64) (*model.NoteVersion, error)
 	TrimNoteVersions(ctx context.Context, noteID int64, keep int) error
+	RecordRead(ctx context.Context, userID int64, noteID int64) error
+	GetHistoryList(ctx context.Context, userID int64, before *model.FeedCursor, limit int) ([]model.NoteHistoryItem, error)
 }
 type GormNoteRepo struct {
 	db     *gorm.DB
@@ -441,4 +443,46 @@ func (r *GormNoteRepo) BatchAddCounters(ctx context.Context, like, favorite, com
 
 	sql := "UPDATE notes SET " + strings.Join(updates, ", ") + " WHERE id IN ?"
 	return r.db.WithContext(ctx).Exec(sql, ids).Error
+}
+
+func (r *GormNoteRepo) RecordRead(ctx context.Context, userID int64, noteID int64) error {
+	return r.db.WithContext(ctx).
+		Session(&gorm.Session{SkipDefaultTransaction: true}).
+		Model(&model.NoteViewHistory{}).
+		Clauses(clause.OnConflict{
+			DoUpdates: clause.Assignments(map[string]any{
+				"last_viewed_at": gorm.Expr(
+					"GREATEST(last_viewed_at, UTC_TIMESTAMP(6))",
+				),
+			}),
+		}).Create(map[string]any{
+			"user_id":        userID,
+			"note_id":        noteID,
+			"last_viewed_at": gorm.Expr("UTC_TIMESTAMP(6)"),
+		}).Error
+}
+
+func (r *GormNoteRepo) GetHistoryList(ctx context.Context, userID int64, before *model.FeedCursor, limit int) ([]model.NoteHistoryItem, error) {
+	query := r.db.WithContext(ctx).
+		Table("note_view_history AS h").
+		Select("h.note_id, n.author_id, n.title, n.images, n.type, "+
+			"TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', h.last_viewed_at) AS viewed_at_micros").
+		Joins("JOIN notes n ON n.id = h.note_id").
+		Where("h.user_id = ? AND n.status = ?", userID, model.NoteStatusPublished).
+		Where("NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = ? AND b.blocked_id = n.author_id)", userID).
+		Where("NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = n.author_id AND b.blocked_id = ?)", userID)
+
+	if before != nil {
+		viewedAt := before.PublishedAt.UTC().Format("2006-01-02 15:04:05.000000")
+		query = query.Where(
+			"(h.last_viewed_at < ?) OR "+
+				"(h.last_viewed_at = ? AND h.note_id < ?)",
+			viewedAt, viewedAt, before.ID,
+		)
+	}
+
+	var items []model.NoteHistoryItem
+	err := query.Order("h.last_viewed_at DESC, h.note_id DESC").
+		Limit(limit).Find(&items).Error
+	return items, err
 }

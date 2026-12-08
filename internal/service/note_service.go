@@ -521,3 +521,39 @@ func (s *NoteService) RestoreVersion(ctx context.Context, noteID, authorID, vers
 	_ = s.cache.Delete(ctx, cache.UserNotesKey(authorID, 20))
 	return nil
 }
+
+func (s *NoteService) RecordRead(ctx context.Context, userID int64, note *model.Note) error {
+	if userID <= 0 || note.Status != model.NoteStatusPublished {
+		return nil
+	}
+	if s.block != nil && userID != note.AuthorID {
+		blocked, err := s.block.IsBlockedEitherWay(ctx, userID, note.AuthorID)
+		if err != nil || blocked {
+			return err
+		}
+	}
+	return s.repo.RecordRead(ctx, userID, note.ID)
+}
+
+var ErrInvalidHistoryCursor = errors.New("invalid history cursor")
+
+func (s *NoteService) NoteViewHistoryList(ctx context.Context, userID int64, rawCursor string, limit int) ([]model.NoteHistoryItem, string, error) {
+	before, err := cursor.ParseFeedCursor(rawCursor)
+	if err != nil || (before != nil &&
+		(before.ID <= 0 || before.PublishedAt.UnixNano() <= 0)) {
+		return nil, "", ErrInvalidHistoryCursor
+	}
+
+	items, err := s.repo.GetHistoryList(ctx, userID, before, limit+1)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(items) <= limit {
+		return items, "", nil
+	}
+
+	items = items[:limit]
+	last := items[len(items)-1]
+	nextCursor := cursor.EncodeFeedCursor(time.UnixMicro(last.ViewedAtMicros), last.NoteID)
+	return items, nextCursor, nil
+}

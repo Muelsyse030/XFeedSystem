@@ -167,7 +167,6 @@ func (h *UserHandler) GetProfile(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
 
-// Search 按用户名前缀搜索用户（发起私信用）
 func (h *UserHandler) Search(c *gin.Context) {
 	keyword := strings.TrimSpace(c.Query("username"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))

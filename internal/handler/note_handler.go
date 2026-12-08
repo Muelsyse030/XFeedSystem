@@ -3,6 +3,7 @@ package handler
 import (
 	"XFeedSystem/internal/cache"
 	"XFeedSystem/internal/model"
+	"XFeedSystem/internal/pkg/logger"
 	"XFeedSystem/internal/repo"
 	"XFeedSystem/internal/service"
 	"context"
@@ -217,6 +218,11 @@ func (h *NoteHandler) Detail(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 5004, "message": err.Error()})
 		return
+	}
+	if userID > 0 {
+		if err := h.noteService.RecordRead(c.Request.Context(), userID, note); err != nil {
+			logger.Sugar.Warnw("record note view failed", "note_id", note.ID, "error", err)
+		}
 	}
 	if userID == 0 && h.cache != nil {
 		_ = h.cache.Set(c.Request.Context(), cache.NoteDetailRawKey(id), string(body), 30*time.Second)
@@ -911,4 +917,51 @@ func (h *NoteHandler) RestoreVersion(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"code": 0, "message": "ok"})
+}
+
+func (h *NoteHandler) NoteViewHistoryList(c *gin.Context) {
+	userID, ok := getUserIDFromContext(c)
+	if !ok || userID <= 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"code": 4010, "message": "unauthorized"})
+		return
+	}
+
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", "20"))
+	if err != nil || limit < 1 || limit > 50 {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 4001, "message": "invalid limit"})
+		return
+	}
+
+	rows, nextCursor, err := h.noteService.NoteViewHistoryList(
+		c.Request.Context(), userID, c.Query("cursor"), limit,
+	)
+	if errors.Is(err, service.ErrInvalidHistoryCursor) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 4002, "message": "invalid cursor"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": 5000, "message": "list history failed"})
+		return
+	}
+
+	items := make([]gin.H, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, gin.H{
+			"viewed_at": time.UnixMicro(row.ViewedAtMicros).UTC(),
+			"note": gin.H{
+				"id":        row.NoteID,
+				"author_id": row.AuthorID,
+				"title":     row.Title,
+				"images":    parseImages(row.Images),
+				"type":      row.Type,
+			},
+		})
+	}
+
+	c.Header("Cache-Control", "private, no-store")
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "ok",
+		"data":    gin.H{"items": items, "next_cursor": nextCursor},
+	})
 }

@@ -180,6 +180,8 @@ func SetupRouter(db *gorm.DB, appCfg config.Config) *gin.Engine {
 		auth.POST("/topics/:id/follow", topicHandler.Follow)
 		auth.DELETE("/topics/:id/follow", topicHandler.Unfollow)
 		auth.GET("/me/topics", topicHandler.Followed)
+
+		auth.GET("/me/history", noteHandler.NoteViewHistoryList)
 	}
 
 	admin := auth.Group("/admin")
