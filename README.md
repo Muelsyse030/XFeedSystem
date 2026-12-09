@@ -1,6 +1,6 @@
 # XFeedSystem
 
-发现型内容社区后端 API。基于 Go + Gin，自带 **Feed 打分引擎**（Redis ZSET + 每用户排名缓存）、**关注时间线**（Redis Timeline 混合 Fanout）、全文搜索（Meilisearch）与**事件驱动架构**（事务性 Outbox + Redis Streams + 独立 worker 进程），支持笔记（富文本/视频）、关注/点赞/评论/收藏、通知、拉黑、Feed 不感兴趣、站内信、举报与管理员后台，前端为 React SPA（`xfeed-discover-page-source`）。
+XFeedSystem 是一个基于 Go 和 Gin 的内容社区后端。它提供**推荐流 V2**、**关注时间线**和 Meilisearch 全文搜索，支持图文与视频笔记、阅读历史、话题、评论、收藏、通知和站内信。API 处理请求，独立 Worker 通过事务性 Outbox 和 Redis Streams 处理 Feed 更新、搜索索引、通知与计数。前端为 React SPA（`xfeed-discover-page-source`）。
 
 ## 技术栈
 
@@ -37,7 +37,7 @@ graph LR
 - **Relay**：worker 周期领取待发布事件（`SKIP LOCKED` 防止多实例互抢），按批 Pipeline `XADD` 到 Redis Streams 后**批量标记已发布**；发布失败整批累加重试次数（`attempts`）。批量与间隔走 `config.yaml` 的 `event.relay` 配置（默认 500 条/100ms）。
 - **消费组**：`xfeed:feed` / `xfeed:search` / `xfeed:notify` / `xfeed:counter` 四个消费组各自独立推进游标、互不拖累；批量 `XReadGroup`（默认 64 条）+ 批量 `XAck`，失败消息不 ack、留在 pending 由 `XAutoClaim` 恢复。
 - **职责划分**：
-  - feed 组：维护打分 ZSET、失效页缓存、驱动 Following Fanout；
+  - feed 组维护全局打分 ZSET 并驱动 Following Fanout。回退旧推荐流时继续清理旧版页缓存。
   - search 组：回读 MySQL（真相源）同步 Meilisearch；
   - notify 组：整批去重创建站内通知与 @提及，未读数走 Redis Pipeline；
   - counter 组：把点赞/收藏/一级评论事件**聚合后 INCRBY** 进 Redis 计数键，再由独立 Flusher 每 2s 批量 `CASE WHEN` 落库（失败回滚 Redis，不丢计数）。
@@ -45,26 +45,22 @@ graph LR
 - **配置化与监控**：relay/consumer/counter 参数集中在 `config.yaml` 的 `event` 段；worker 每 10s 打点 outbox 积压与各消费组 `XPENDING`。
 - **多实例安全**：计数器落库与打分周期重算收归 worker，API 多实例不会重复执行。
 
-## 核心设计：Feed 引擎（foryou）
+## 核心设计：推荐流 V2（`foryou`）
 
-`foryou` feed 采用 **全局基础分 ZSET（候选 Top 1000）+ 每用户排名缓存 + 读时个性化 + MMR 多样性**：
+推荐流从共享的 Redis ZSET `feed:engine:v1:0` 取基础分最高的 1,000 条已发布笔记作为候选。基础分由互动量、时间衰减、48 小时新笔记保底分和阅读转化率计算。Worker 根据事件更新单条分数，每 5 分钟对账并重算仍处于保底期的笔记。API 实例通过 Redis 协调全局榜单重建。
 
-- 全部已发布笔记在共享 ZSET（`feed:engine:v1:0`）中维护基础分；读取时只取全局 Top 1000 作为候选（`FeedCandidateLimit`），控制下游画像/元数据查询规模。
-- 基础分（`internal/service/feed_scorer.go`）：互动量（点赞×3 + 收藏×5 + 评论×4）× 时间衰减（24h 冻结）× 关注加权 × 类型偏好 + 新笔记保底热度（48h 内线性衰减，零互动也能进首页）+ CTR 加成（阅读/曝光）。
-- 分数折叠：`zsetScore = round(score×10000)×10⁶ + id`，ZSET 内无同分并列，`ZREVRANGEBYSCORE` 一条命令读候选。
-- **每用户排名缓存**：个性化重排 + MMR 多样性后的最终顺序以“排名”写入 `feed:user:{id}:rank`（10s TTL），翻页命中时直接按位置切片返回，跳过全量 ZSET / 画像 / 排序；互动事件只更新单条分数、不再全局失效页缓存（避免失效风暴），隐藏/拉黑/关注变化才精确失效该用户。
-- 读时个性化：按当前用户的关注关系、关注话题与类型偏好重算每条笔记分数后排序，再做「不感兴趣」过滤与拉黑过滤；这些参数（关注话题、类型偏好、隐藏集合、拉黑集合等）均带 Redis 缓存并随写操作同步维护，拉黑过滤改为“作者去重后一次 IN 批量查询”。
-- 多样性（MMR）：对排序后的候选做贪心重排（O(N log N)）——已选作者的其余候选、与已选内容同话题/同类型的候选按惩罚系数衰减分数（自己的笔记不限量），替代原先“每作者最多 2 条”的硬截断。
-- 位置分页：多样性重排后按**位置偏移游标**分页，顺序稳定、不重不漏。
-- 不感兴趣：隐藏的笔记直接过滤出流；每次隐藏使该笔记类型的个性化权重降低 0.4（最低 -0.8，即乘数最低 0.2），连续对同一类型不感兴趣会显著下调该类型的展示权重，可随时撤销。
-- 事件驱动维护：feed worker 消费事件后增量 `ZADD` 重算单条分数、`ZREM` 移除已删笔记，再失效页字节缓存；ZSET 懒重建（TTL 60s）与每 5 分钟对账兜底（比对 ZSET 与 DB 已发布数，漂移超限自动删除重建）。
-- 多级缓存：首页/翻页/详情/主页响应以**原始字节**缓存于 Redis（TTL 10-60s），命中时零序列化直接返回；单条笔记另有 `feed:note:{id}` JSON 缓存（10min），Like/评论等操作直接读缓存笔记。
+- **登录用户**按关注作者、关注话题和类型偏好排序，用曝光疲劳度降低重复展示的内容权重。最近 2 小时曝光过的笔记排在新鲜候选之后。多样性重排分散同作者、同话题与同类型内容，候选充足时从未曝光内容中选出探索位。
+- **登录分页**按用户的 Redis 会话快照读取。快照保留 30 分钟，翻页时续期，3 秒内的重复首页请求可复用快照。每次返回时重新检查笔记可见性与双向拉黑关系。单轮结束后可生成新一轮，最多 3 轮。
+- **游客**使用随机种子重新排列全局候选，同一轮沿游标继续读取。匿名页面缓存 1 分钟，仅累计全局曝光量。
+- **不感兴趣**会从新建快照中移除对应笔记，并按类型降低个性化权重。用户可以撤销隐藏。
 
-> 候选截断 1000 + 每用户排名缓存面向当前规模；笔记量级再上一个台阶后，可把排名缓存改成增量维护的排序结构。
+普通翻页原样传回 `next_cursor`，为空时结束。登录用户主动刷新可传 `cursor=u1.new.1.0` 来新建快照。笔记被过滤后可能出现 `items` 为空且仍有 `next_cursor` 的页面。
+
+V2 默认启用。设置 `XFEED_FORYOU_V2=0` 可回退旧推荐流，API 和 Worker 使用同一值。参数与游标协议见[推荐流 V2 开发文档](docs/foryou-feed-v2-development.md)。
 
 ## 核心设计：关注时间线（Following Feed）
 
-`following` feed 采用 **Redis Timeline 混合 Fanout**：普通作者发布时写扩散，大 V（粉丝数 ≥ 10,000）发布时只写作者时间线、读端拉取合并。HTTP 请求不等待 fanout，全部由 feed 消费组事件驱动：
+`following` feed 采用 **Redis Timeline 混合 Fanout**：普通作者发布时写扩散，大 V（默认粉丝数 ≥ 10,000，可用 `XFEED_FOLLOWING_THRESHOLD` 调整）发布时只写作者时间线、读端拉取合并。HTTP 请求不等待 fanout，全部由 feed 消费组事件驱动：
 
 - **写路径**（`internal/service/following_fanout_service.go`）：
   - 发布笔记：先写作者时间线 `feed:author:{aid}`（必写，Celebrity Pull 数据源）；粉丝 < 10,000 再按 500 人/批 Pipeline 写进每个粉丝的 `feed:following:{uid}`；
@@ -79,7 +75,9 @@ graph LR
 | 功能 | 说明 |
 |---|---|
 | 笔记 | 富文本（白名单清洗）/ 视频 / 多图；正文首图自动作为封面；编辑自动留档，作者可查看/恢复最近 50 个版本 |
-| 关注 Feed | 关注的人时间线：Redis Timeline 混合 Fanout（写扩散 + 大 V 拉取），游标分页 |
+| 推荐流 V2 | 登录用户使用个性化会话快照，游客使用随机种子分页 |
+| 关注 Feed | 关注的人时间线，Redis Timeline 混合 Fanout（写扩散 + 大 V 拉取），游标分页 |
+| 阅读历史 | 登录后打开已发布笔记时记录最近阅读时间，重复打开更新同一条记录 |
 | 互动 | 点赞、收藏、评论、关注、拉黑（计数异步聚合落库） |
 | 话题 | 正文 `#话题` 自动提取，热度榜/搜索；可关注话题，关注话题的内容在 Feed 中加权 ×1.5 |
 | 搜索 | Meilisearch 全文搜索（标题/内容/作者）+ 用户按用户名前缀搜索 |
@@ -96,73 +94,86 @@ cmd/api/           # API 入口
 cmd/worker/        # worker 进程（outbox relay + 四消费组 + counter 落库/flusher）
 configs/           # config.yaml + 数据库初始化
 internal/
-  cache/           # Redis 封装（字节缓存、Feed ZSET/排名、Following Timeline、计数）
+  cache/           # Redis 封装（Feed ZSET、推荐流会话与曝光、关注时间线、计数）
   events/          # 事件契约（类型与 Payload）
   handler/         # Gin handlers（含原始字节缓存逻辑）
   middleware/      # JWT、管理员鉴权、慢请求/错误日志
   model/           # GORM 模型
   outbox/          # 事务性 Outbox（事件写入 + relay）
-  pkg/cursor/      # 游标编解码（分数游标 / 时间游标）
+  pkg/cursor/      # 游标编解码（推荐流会话 / 时间游标等）
   queue/           # Redis Streams 消费组（单条/批量消费）
   repo/            # 数据访问层
   routers/         # 路由注册 + pprof 开关
   service/         # 业务逻辑（Feed 引擎、关注 Fanout/时间线、通知批量、站内信、举报等）
-deploy/            # systemd 单元、安装脚本
+deploy/            # 生产 Docker Compose、systemd 单元、安装脚本
 migrations/        # SQL 迁移
-scripts/           # Docker Compose（MySQL/Redis）
+scripts/           # 本地 Docker Compose 和测试数据脚本
 ```
 
 ## 快速开始
 
-### 依赖
+需要 Go 1.24+、Docker 和 Docker Compose。
 
-- Go 1.24+（`go.mod` 要求）
-- Docker（用于 MySQL/Redis/Meilisearch）
-
-### 启动依赖
+### 启动依赖并迁移数据库
 
 ```bash
-make docker-up        # 启动 MySQL(3308) + Redis(6380) 容器
-docker run -d --name feed_meilisearch -p 7700:7700 \
-  -e MEILI_MASTER_KEY=your_master_key getmeili/meilisearch:v1.14
+docker compose -f scripts/docker-compose.yaml up -d
 ```
 
-### 配置
-
-复制 `.env.example` 为 `.env`，按需覆盖 `config.yaml` 中的敏感项（生产必须覆盖 `XFEED_JWT_SECRET`、`XFEED_MEILISEARCH_API_KEY`、COS 密钥）：
+本地 Compose 启动 MySQL（3308）、Redis（6380）和 Meilisearch（7700）。MySQL 就绪后，在空库上按编号执行迁移。
 
 ```bash
-cp .env.example .env
+make docker-migrate
 ```
 
-`config.yaml` 的 `event` 段集中了事件管道参数（relay 批量/间隔、consumer 批量/块读、counter 刷库间隔/批量），均有默认值；请求访问日志可通过 `XFEED_REQUEST_LOG=0` 关闭。
+已有数据库按编号补跑未执行的迁移。从已执行 `016` 的版本升级时，执行 [`017_read_history.sql`](migrations/017_read_history.sql) 创建阅读历史表。
 
-### 运行
+### 运行 API 和 Worker
+
+在两个终端分别运行以下命令。
 
 ```bash
-make run        # 本地直接运行（go run）
-make build      # 编译到 build/xfeed-api
-go run ./cmd/worker   # 事件 worker（outbox relay + 四消费组）
+XFEED_COS_ENABLE=false make run
+go run ./cmd/worker
 ```
+
+默认连接地址在 [`configs/config.yaml`](configs/config.yaml) 中。若修改了本地依赖的地址或密码，在两个进程的环境中设置相应的 `XFEED_*` 变量。事件批量大小和刷库间隔由 `event` 段配置，访问日志可用 `XFEED_REQUEST_LOG=0` 关闭。
+
+启动后访问 `http://localhost:8000/health/ready` 检查 API 依赖是否就绪。
 
 ## 部署
 
+### Docker Compose
+
+复制 [`.env.example`](.env.example) 为 `.env` 并填写生产配置。MySQL DSN、Redis 和 Meilisearch 分别使用 `mysql:3306`、`redis:6379`、`http://meilisearch:7700`。设置 `MYSQL_ROOT_PASSWORD`、`MEILI_MASTER_KEY`、匹配的 `XFEED_MEILISEARCH_API_KEY` 和 `XFEED_JWT_SECRET`。启用上传时配置腾讯云 COS，关闭上传时设置 `XFEED_COS_ENABLE=false`。
+
 ```bash
-make deploy SERVER=user@host
+compose() { docker compose --env-file .env -f deploy/docker-compose.prod.yaml "$@"; }
+compose up -d --wait mysql
 ```
 
-`make deploy` 会打包二进制 + 配置 + 迁移 + systemd 单元，上传后在服务器执行 `deploy/install.sh update` 并自动重启服务。
+在空库上执行以下迁移命令。升级已有库时，将循环中的 `migrations/*.sql` 替换为尚未执行的迁移文件，按编号执行。
 
-> 事件 worker 需要单独部署运行：目前 `make deploy` 尚未打包 worker，可先手动编译 `go build -o build/xfeed-worker ./cmd/worker` 并配置 systemd 单元。
+```bash
+(
+  set -e
+  for file in migrations/*.sql; do
+    compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot feed_system' < "$file"
+  done
+)
+```
 
-生产服务器组件：
+迁移成功后启动 API、Worker 和其余依赖。API 和 Worker 由同一个 Dockerfile 构建，默认共同启用推荐流 V2。
 
-| 组件 | 说明 |
-|---|---|
-| `xfeed-api.service` | systemd 托管 Go 服务，`/opt/xfeed/xfeed-api` |
-| `xfeed-worker` | 事件 worker（outbox relay + 四消费组 + 计数落库），需单独部署 |
-| nginx | TLS 终止、`/api/` 反代到 :8000（upstream keepalive 64）、HTTP→HTTPS 301、HSTS/安全头 |
-| Docker | `feed_mysql`（3308→3306）、`feed_redis`（6380→6379）、`feed_meilisearch`（7700） |
+```bash
+compose up -d --build
+compose ps
+compose logs -f worker
+```
+
+### 二进制与 systemd
+
+`make deploy SERVER=user@host` 打包 API、配置、迁移与 systemd 单元，上传后通过仓库自带的 `deploy/install.sh update` 重启 API。部署前在目标库应用待执行的 SQL 迁移。另用 `go build -o build/xfeed-worker ./cmd/worker` 编译 Worker 并为它配置 systemd 服务，使两个进程使用一致的数据库、Redis、Meilisearch 和推荐流开关配置。现有 nginx 部署可继续通过 `/api/` 反代 API 的 8000 端口，并提供 TLS 终止和连接复用。
 
 ## API 概览
 
@@ -171,7 +182,7 @@ make deploy SERVER=user@host
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/register` `/login` | 注册 / 登录（返回 JWT） |
-| GET | `/feed?type=foryou\|following&cursor=&limit=` | Feed（引擎排序 / 关注时间线，游标分页） |
+| GET | `/feed?type=foryou&cursor=&limit=` | 推荐流 V2（登录个性化 / 游客随机，游标分页） |
 | GET | `/notes/:id` | 笔记详情（匿名走字节缓存） |
 | GET | `/topics/hot` `/topics/:id/feed` `/topics/suggest` | 话题 |
 | GET | `/users/:id` `/users/:id/notes` | 用户主页 / 用户笔记 |
@@ -184,6 +195,8 @@ make deploy SERVER=user@host
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/me` `/me/favorites` `/me/notifications*` | 个人中心 / 收藏 / 通知 |
+| GET | `/feed?type=following&cursor=&limit=` | 关注时间线，游标分页 |
+| GET | `/me/history?cursor=&limit=` | 本人的阅读历史，按最近阅读倒序，默认 20 条、最多 50 条 |
 | GET | `/users/search?username=` | 按用户名前缀搜索用户 |
 | POST/DELETE | `/feed/hide` `/feed/hide/:noteId` | 不感兴趣（隐藏笔记）/ 撤销 |
 | POST/DELETE | `/topics/:id/follow` | 关注 / 取关话题 |
@@ -212,9 +225,11 @@ make deploy SERVER=user@host
 | GET | `/admin/reports?status=` | 举报队列（0=待处理） |
 | PATCH | `/admin/reports/:id` | 处置举报（成立→删除/封禁，驳回→标记） |
 
-## 性能基线
+阅读历史返回 `data.items` 和 `data.next_cursor`，每条记录包含 `viewed_at` 和笔记摘要。其余接口参数与响应示例见 [API 文档](docs/api.md)与 [OpenAPI 定义](docs/openapi.yaml)。
 
-最新实测（2026-09，8 vCPU / 15G，nginx → xfeed-api×2 + xfeed-worker，v7.1），详见 `docs/` 下各轮压测报告：
+## 历史性能基线
+
+以下数据来自 2026 年 9 月的 v7.1 基线（8 vCPU / 15 GB，nginx → 2 个 API 实例和 1 个 Worker），测试早于推荐流 V2。
 
 | 指标 | 数值 |
 |---|---|
@@ -248,16 +263,16 @@ go tool pprof -http=:8081 /tmp/cpu.pprof
 
 ### 缓存与引擎
 
-- 打分 ZSET：`feed:engine:v1:0`（候选 Top 1000），每用户排名缓存 `feed:user:{id}:rank`（10s TTL）；由 feed worker 增量维护，懒重建 TTL 60s + 每 5 分钟对账兜底。
+- 全局基础分使用 `feed:engine:v1:0`，由 Worker 增量更新。API 多实例通过 Redis 协调重建。
+- 推荐流 V2 使用 `feed:sess:{uid}:{sid}` 缓存会话快照，`feed:sess:last:{uid}` 支持首页短时复用，`feed:seen:{uid}` 保留最近曝光记录（最多 2,000 条，TTL 7 天）。游客页面使用 `feed:anon:page:*`。
 - 事件流：Redis Streams `xfeed:events`，消费组 `xfeed:feed` / `xfeed:search` / `xfeed:notify` / `xfeed:counter`；通知幂等依赖 `notifications (event_id, user_id)` 唯一约束；计数键 `counter:like|favorite|comment:{noteID}`，去重键 `cntdedup:{eventID}`。
 - 关注 Timeline：`feed:following:{uid}` / `feed:author:{aid}`（毫秒时间戳 ZSET，各保留最近 800 条）。
-- 响应字节缓存 key：`feed:foryou:raw:*`、`feed:page:raw:*`、`note:detail:raw:*`、`user:profile:raw:*`；单条笔记 JSON `feed:note:{id}`；未读数 `notif:unread:{uid}`。
+- 字节缓存包括 `feed:following:raw:*`、`note:detail:raw:*` 和 `user:profile:raw:*`。`feed:foryou:raw:*`、`feed:page:raw:*` 和 `feed:user:*:rank` 服务于旧版推荐流。
 
 ## 已知限制
 
 - 互动计数改为异步聚合落库（Redis → 每 2s 批量刷库）：正常延迟一个刷库周期，评论洪峰时随事件管道积压而拉长，但不丢计数。
 - `following` 关注时间线：Redis 冷启动首请求走 MySQL SQL 分页兜底，并异步物化 Timeline；Redis 恢复后自动切回。
 - 登录用户详情接口（含 is_liked/is_favorited）不走字节缓存。
-- Feed 候选 Top 1000 + 每用户排名缓存面向当前规模设计，规模增大后需要替换为增量维护的排序结构。
-- `make deploy` 暂未打包 worker 与对应 systemd 单元，需要手动部署。
+- 登录推荐流快照过期后会重新排序，后续页面可能出现已看过的内容。
 - 事件发布失败仅靠轮询重试（`attempts` 计数），暂无死信队列与告警。
