@@ -14,6 +14,7 @@ const (
 	GroupSearch  = "xfeed:search"
 	GroupNotify  = "xfeed:notify"
 	GroupCounter = "xfeed:counter"
+	GroupAI      = "xfeed:ai"
 
 	// NoteCreated 事件类型
 	NoteCreated     = "note.created"
@@ -27,6 +28,7 @@ const (
 	UserFollowed    = "user.followed"
 	CommentDeleted  = "comment.deleted"
 	UserUnfollowed  = "user.unfollowed"
+	NotePublished   = "note.published"
 )
 
 // Payload 是所有事件共用的负载，字段按事件类型取用。

@@ -9,12 +9,15 @@ import (
 )
 
 type NoteDocument struct {
-	ID          int64  `json:"id"`
-	Title       string `json:"title"`
-	Content     string `json:"content"`
-	AuthorID    int64  `json:"author_id"`
-	Type        int8   `json:"type"`
-	PublishedAt int64  `json:"published_at"`
+	ID             int64    `json:"id"`
+	Title          string   `json:"title"`
+	Content        string   `json:"content"`
+	AuthorID       int64    `json:"author_id"`
+	Type           int8     `json:"type"`
+	PublishedAt    int64    `json:"published_at"`
+	AISummary      string   `json:"ai_summary"`
+	AITags         []string `json:"ai_tags"`
+	AIQualityScore float64  `json:"ai_quality_score"`
 }
 
 type SearchRepo struct {
@@ -39,7 +42,7 @@ func (r *SearchRepo) EnsureIndex(ctx context.Context) error {
 	}
 
 	_, err = idx.UpdateSettings(&meilisearch.Settings{
-		SearchableAttributes: []string{"title", "content"},
+		SearchableAttributes: []string{"title", "content", "ai_summary", "ai_tags"},
 		SortableAttributes:   []string{"published_at"},
 		FilterableAttributes: []string{"author_id", "type"},
 	})
@@ -99,5 +102,5 @@ func (r *SearchRepo) Search(ctx context.Context, keyword string, offset, limit i
 }
 
 func (r *SearchRepo) IsHealthy(ctx context.Context) bool {
-    return r.client.IsHealthy()
+	return r.client.IsHealthy()
 }

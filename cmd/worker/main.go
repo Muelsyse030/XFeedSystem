@@ -114,6 +114,7 @@ func main() {
 
 	start(events.GroupFeed, feedHandler(feedService, followingFanout, redisCache))
 	start(events.GroupSearch, searchHandler(searchRepo, noteRepo))
+	start(events.GroupAI, AiHandler(noteRepo))
 	startBatch(events.GroupNotify, notifyBatchHandler(notifService, userRepo, blockService))
 	startEventMonitor(ctx, db, queue.NewStream(streamClient), 10*time.Second)
 	startBatch(events.GroupCounter, counterBatchHandler(redisCache))
@@ -138,7 +139,7 @@ func main() {
 func feedHandler(feed *service.FeedService, fanout *service.FollowingFanoutService, rc *cache.RedisCache) queue.Handler {
 	return func(ctx context.Context, typ string, p events.Payload) error {
 		switch typ {
-		case events.NoteCreated:
+		case events.NoteCreated, events.NotePublished:
 			if err := feed.UpsertNoteScore(ctx, p.NoteID); err != nil {
 				return err
 			}
@@ -199,7 +200,7 @@ func counterDedupKey(eventID int64) string {
 func searchHandler(sr *repo.SearchRepo, nr *repo.GormNoteRepo) queue.Handler {
 	return func(ctx context.Context, typ string, p events.Payload) error {
 		switch typ {
-		case events.NoteCreated, events.NoteUpdated:
+		case events.NoteCreated, events.NoteUpdated, events.NotePublished:
 			n, err := nr.GetByID(ctx, p.NoteID)
 			if err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -209,16 +210,19 @@ func searchHandler(sr *repo.SearchRepo, nr *repo.GormNoteRepo) queue.Handler {
 				// MySQL 超时/断连等临时错误：绝不能当成 NotFound 误删索引，返回 error 等待重试
 				return err
 			}
-			if n.Status != model.NoteStatusPublished {
+			if !n.IsPublic() {
 				return sr.Delete(ctx, p.NoteID)
 			}
 			return sr.Index(ctx, &repo.NoteDocument{
-				ID:          n.ID,
-				Title:       n.Title,
-				Content:     cursor.StripHTML(n.Content),
-				AuthorID:    n.AuthorID,
-				Type:        n.Type,
-				PublishedAt: n.PublishedAt.Unix(),
+				ID:             n.ID,
+				Title:          n.Title,
+				Content:        cursor.StripHTML(n.Content),
+				AuthorID:       n.AuthorID,
+				Type:           n.Type,
+				PublishedAt:    n.PublishedAt.Unix(),
+				AITags:         n.AITags,
+				AISummary:      n.AISummary,
+				AIQualityScore: n.AIQualityScore,
 			})
 		case events.NoteDeleted:
 			return sr.Delete(ctx, p.NoteID)
@@ -503,4 +507,88 @@ func notifyBatchHandler(ns *service.NotificationService, ur repo.UserRepo, bs *s
 		}
 		return ns.BatchCreate(ctx, rows)
 	}
+}
+
+func AiHandler(nr *repo.GormNoteRepo) queue.Handler {
+	return func(ctx context.Context, typ string, p events.Payload) error {
+		if typ != events.NoteCreated {
+			return nil
+		}
+		n, err := nr.GetByID(ctx, p.NoteID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n.Status != model.NoteStatusPublished || n.AIStatus != model.NoteAIStatusPending {
+			return nil
+		}
+
+		decision := ReviewNote(n.Title)
+		var aiResult *model.AiReviewResult
+		if decision == model.NoteAIStatusPassed {
+			aiResult, err = enrichNote(n)
+			if err != nil {
+				return err
+			}
+		}
+		result, err := nr.UpdateAIStatusAndPublishi(ctx, p.NoteID, p.AuthorID, decision, aiResult)
+		if err != nil {
+			return err
+		}
+		if !result {
+			logger.Sugar.Info("skip status is changed or note is deleted")
+			return nil
+		}
+		if result == true {
+			logger.Sugar.Info("status is changed")
+			logger.Sugar.Infow("AI audit decision", "note_id", n.ID, "decision", decision)
+			return nil
+		}
+		logger.Sugar.Infow(
+			"AI audit decision",
+			"note_id", n.ID,
+			"decision", decision,
+		)
+		return nil
+	}
+}
+
+func ReviewNote(title string) string {
+	if strings.Contains(title, "[mock:reject]") {
+		return model.NoteAIStatusRejected
+	}
+	return model.NoteAIStatusPassed
+}
+
+func enrichNote(note *model.Note) (*model.AiReviewResult, error) {
+	plainText := note.Content
+
+	if note.ContentFormat == service.ContentFormatRich {
+		plainText = cursor.StripHTML(note.Content)
+	}
+	plainText = strings.Join(strings.Fields(plainText), " ")
+	if plainText == "" {
+		return &model.AiReviewResult{
+			Tags:         nil,
+			Summary:      "",
+			QualityScore: 0,
+		}, errors.New("note content is empty after nromaliztion")
+	}
+	summary := cursor.BuildSummary(plainText, 47)
+	if summary == "" {
+		return &model.AiReviewResult{
+			Tags:         nil,
+			Summary:      "",
+			QualityScore: 0,
+		}, errors.New("note summary is empty")
+	}
+	tags := []string{"mock"}
+	qualityScore := int64(50)
+	return &model.AiReviewResult{
+		Tags:         tags,
+		Summary:      summary,
+		QualityScore: float64(qualityScore),
+	}, nil
 }

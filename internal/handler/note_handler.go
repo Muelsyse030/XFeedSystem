@@ -95,6 +95,7 @@ func (h *NoteHandler) Create(c *gin.Context) {
 			"type":           note.Type,
 			"video_url":      note.VideoURL,
 			"published_at":   note.PublishedAt,
+			"ai_status":      note.AIStatus,
 			"created_at":     note.CreatedAt,
 		},
 	})
@@ -161,27 +162,18 @@ func (h *NoteHandler) Detail(c *gin.Context) {
 	}
 
 	userID, _ := getUserIDFromContext(c)
-	if h.stats != nil {
-		h.stats.RecordRead(c.Request.Context(), id)
-	}
-	// 匿名详情：命中原始字节缓存直接返回，零序列化
-	if userID == 0 && h.cache != nil {
-		cacheKey := cache.NoteDetailRawKey(id)
-		if body, err := h.cache.Get(c.Request.Context(), cacheKey); err == nil {
-			c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(body))
-			return
-		}
-	}
-
-	note, err := h.noteService.GetByID(c.Request.Context(), id)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"code":    5004,
-			"message": "get note failed",
-		})
+	note, err := h.noteService.GetByIDSkipCache(c.Request.Context(), id)
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !note.CanView(userID)) {
+		c.JSON(http.StatusNotFound, gin.H{"code": 4004, "message": "not found"})
 		return
 	}
-
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"code": 5004, "message": "get note failed"})
+		return
+	}
+	if h.stats != nil && note.IsPublic() {
+		h.stats.RecordRead(c.Request.Context(), id)
+	}
 	isLiked := false
 	isFavorited := false
 	if userID > 0 {
@@ -214,20 +206,15 @@ func (h *NoteHandler) Detail(c *gin.Context) {
 			"is_favorited":   isFavorited,
 		},
 	}
-	body, err := json.Marshal(resp)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 5004, "message": err.Error()})
-		return
+	if userID == note.AuthorID {
+		resp["data"].(gin.H)["ai_status"] = note.AIStatus
 	}
 	if userID > 0 {
 		if err := h.noteService.RecordRead(c.Request.Context(), userID, note); err != nil {
 			logger.Sugar.Warnw("record note view failed", "note_id", note.ID, "error", err)
 		}
 	}
-	if userID == 0 && h.cache != nil {
-		_ = h.cache.Set(c.Request.Context(), cache.NoteDetailRawKey(id), string(body), 30*time.Second)
-	}
-	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+	c.JSON(http.StatusOK, resp)
 }
 
 func (h *NoteHandler) Delete(c *gin.Context) {
@@ -618,6 +605,11 @@ func (h *NoteHandler) ListComments(c *gin.Context) {
 		return
 	}
 
+	userID, _ := getUserIDFromContext(c)
+	if err := h.noteService.CheckNoteVisibility(c.Request.Context(), noteID, userID); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"code": 4040, "message": "not found"})
+		return
+	}
 	comments, err := h.noteService.ListCommentsByNoteID(c.Request.Context(), noteID, cursor, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{

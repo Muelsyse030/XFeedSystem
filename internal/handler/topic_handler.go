@@ -3,11 +3,9 @@ package handler
 import (
 	"XFeedSystem/internal/cache"
 	"XFeedSystem/internal/service"
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -49,30 +47,13 @@ func (h *TopicHandler) Feed(c *gin.Context) {
 	}
 	cursorStr := c.Query("cursor")
 
-	// 页字节缓存（与 feed 首页同模式，TTL 10s）
-	cacheKey := cache.TopicFeedRawKey(id, limit, cursorStr)
-	if h.cache != nil {
-		if body, err := h.cache.Get(c.Request.Context(), cacheKey); err == nil {
-			c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(body))
-			return
-		}
-	}
-
 	currentUserID := getCurrentUserID(c)
 	resp, err := h.feedService.ListTopic(c.Request.Context(), id, cursorStr, limit, currentUserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"code": 5003, "message": err.Error()})
 		return
 	}
-	body, err := json.Marshal(gin.H{"code": 0, "message": "ok", "data": resp})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"code": 5003, "message": err.Error()})
-		return
-	}
-	if h.cache != nil {
-		_ = h.cache.Set(c.Request.Context(), cacheKey, string(body), 10*time.Second)
-	}
-	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": resp})
 }
 
 // Suggest GET /topics/suggest?q=美食

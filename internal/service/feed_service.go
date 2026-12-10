@@ -8,11 +8,14 @@ import (
 	"XFeedSystem/internal/repo"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 const (
@@ -392,15 +395,18 @@ func (s *FeedService) buildFeedResponse(ctx context.Context, notes []*model.Note
 			summary = cursor.StripHTML(summary)
 		}
 		item := model.FeedItem{
-			ID:          note.ID,
-			AuthorID:    note.AuthorID,
-			Title:       note.Title,
-			Content:     cursor.BuildSummary(summary, 120),
-			Images:      parseFeedImages(note.Images),
-			Type:        note.Type,
-			VideoURL:    note.VideoURL,
-			Topics:      topicsByNote[note.ID],
-			PublishedAt: note.PublishedAt,
+			ID:             note.ID,
+			AuthorID:       note.AuthorID,
+			Title:          note.Title,
+			Content:        cursor.BuildSummary(summary, 120),
+			Images:         parseFeedImages(note.Images),
+			Type:           note.Type,
+			VideoURL:       note.VideoURL,
+			Topics:         topicsByNote[note.ID],
+			PublishedAt:    note.PublishedAt,
+			AITags:         note.AITags,
+			AISummary:      note.AISummary,
+			AIQualityScore: note.AIQualityScore,
 		}
 
 		if u, ok := userMap[note.AuthorID]; ok {
@@ -589,11 +595,17 @@ func (s *FeedService) filterBlockedNotes(ctx context.Context, userID int64, note
 }
 
 func (s *FeedService) UpsertNoteScore(ctx context.Context, noteID int64) error {
-	if err := s.ensureFeedEngine(ctx, cache.FeedEngineKey(0)); err != nil {
-		return err
+	if s.cache == nil {
+		return nil
 	}
 	note, err := s.repo.GetScoringFields(ctx, noteID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return s.RemoveNoteScore(ctx, noteID)
+	}
 	if err != nil {
+		return err
+	}
+	if err := s.ensureFeedEngine(ctx, cache.FeedEngineKey(0)); err != nil {
 		return err
 	}
 	var st *model.NoteStats
@@ -832,44 +844,5 @@ func (s *FeedService) loadNotesByIDs(ctx context.Context, ids []int64) ([]*model
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	result := make([]*model.Note, 0, len(ids))
-	missIDs := make([]int64, 0, len(ids))
-	if s.cache != nil {
-		keys := make([]string, len(ids))
-		for i, id := range ids {
-			keys[i] = cache.FeedNoteKey(id)
-		}
-		vals, err := s.cache.MGet(ctx, keys...)
-		if err == nil {
-			for i, val := range vals {
-				if val == "" {
-					missIDs = append(missIDs, ids[i])
-					continue
-				}
-				var n model.Note
-				if json.Unmarshal([]byte(val), &n) == nil {
-					result = append(result, &n)
-				} else {
-					missIDs = append(missIDs, ids[i])
-				}
-			}
-		} else {
-			missIDs = ids
-		}
-	} else {
-		missIDs = ids
-	}
-	if len(missIDs) > 0 {
-		dbNotes, err := s.repo.GetByIDs(ctx, missIDs)
-		if err != nil {
-			return result, err
-		}
-		result = append(result, dbNotes...)
-		if s.cache != nil {
-			for _, n := range dbNotes {
-				_ = s.cache.SetJSON(ctx, cache.FeedNoteKey(n.ID), n, 10*time.Minute)
-			}
-		}
-	}
-	return result, nil
+	return s.repo.GetByIDs(ctx, ids)
 }

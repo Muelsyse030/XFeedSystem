@@ -44,7 +44,7 @@ func (r *GormFeedRepo) ListForYou(ctx context.Context, cursor *model.FeedCursor,
 
 	query := r.db.WithContext(ctx).
 		Model(&model.Note{}).
-		Where("status = ?", model.NoteStatusPublished)
+		Where("status = ? AND ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses())
 
 	if cursor != nil && !cursor.PublishedAt.IsZero() {
 		query = query.Where(
@@ -72,7 +72,7 @@ func (r *GormFeedRepo) ListFollowing(ctx context.Context, followIDs []int64, cur
 
 	db := r.db.WithContext(ctx).
 		Model(&model.Note{}).
-		Where("status = ?", model.NoteStatusPublished).
+		Where("status = ? AND ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Where("author_id IN ?", followIDs)
 	if cursor != nil {
 		db = db.Where(
@@ -95,8 +95,8 @@ func (r *GormFeedRepo) ListFollowing(ctx context.Context, followIDs []int64, cur
 func (r *GormFeedRepo) GetByIDs(ctx context.Context, ids []int64) ([]*model.Note, error) {
 	var notes []*model.Note
 	err := r.db.WithContext(ctx).
-		Select("id", "author_id", "title", "content", "content_format", "images", "video_url", "type", "published_at").
-		Where("id IN ? AND status = ?", ids, model.NoteStatusPublished).
+		Select("id", "author_id", "title", "content", "content_format", "images", "video_url", "type", "published_at", "ai_summary", "ai_tags", "ai_quality_score").
+		Where("id IN ? AND status = ? AND ai_status IN ?", ids, model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Order("published_at DESC").
 		Find(&notes).Error
 	return notes, err
@@ -107,7 +107,7 @@ func (r *GormFeedRepo) ListRecent(ctx context.Context, limit int) ([]*model.Note
 	err := r.db.WithContext(ctx).
 		Model(&model.Note{}).
 		Select("id", "author_id", "title", "type", "like_count", "favorite_count", "comment_count", "published_at").
-		Where("status = ?", model.NoteStatusPublished).
+		Where("status = ? AND ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Order("published_at DESC").
 		Limit(limit).
 		Find(&notes).Error
@@ -119,8 +119,8 @@ func (r *GormFeedRepo) ListSince(ctx context.Context, since time.Time, limit int
 	var notes []*model.Note
 	err := r.db.WithContext(ctx).
 		Model(&model.Note{}).
-		Select("id", "author_id", "title", "type", "like_count", "favorite_count", "comment_count", "published_at").
-		Where("status = ? AND published_at >= ?", model.NoteStatusPublished, since).
+		Select("id", "author_id", "title", "type", "like_count", "favorite_count", "comment_count", "published_at", "ai_quality_score").
+		Where("status = ? AND ai_status IN ? AND published_at >= ?", model.NoteStatusPublished, model.PublicNoteAIStatuses(), since).
 		Order("published_at DESC").
 		Limit(limit).
 		Find(&notes).Error
@@ -132,8 +132,8 @@ func (r *GormFeedRepo) ListAllPublished(ctx context.Context) ([]*model.Note, err
 	var notes []*model.Note
 	err := r.db.WithContext(ctx).
 		Model(&model.Note{}).
-		Select("id", "author_id", "title", "type", "like_count", "favorite_count", "comment_count", "published_at").
-		Where("status = ?", model.NoteStatusPublished).
+		Select("id", "author_id", "title", "type", "like_count", "favorite_count", "comment_count", "published_at", "ai_quality_score").
+		Where("status = ? AND ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Find(&notes).Error
 	return notes, err
 }
@@ -143,7 +143,7 @@ func (r *GormFeedRepo) CountPublished(ctx context.Context) (int64, error) {
 	var n int64
 	err := r.db.WithContext(ctx).
 		Model(&model.Note{}).
-		Where("status = ?", model.NoteStatusPublished).
+		Where("status = ? AND ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Count(&n).Error
 	return n, err
 }
@@ -156,7 +156,7 @@ func (r *GormFeedRepo) ListByTopic(ctx context.Context, topicID int64, cursor *m
 	q := r.db.WithContext(ctx).
 		Model(&model.Note{}).
 		Joins("JOIN note_topics nt ON nt.note_id = notes.id AND nt.topic_id = ?", topicID).
-		Where("notes.status = ?", model.NoteStatusPublished)
+		Where("notes.status = ? AND notes.ai_status IN ?", model.NoteStatusPublished, model.PublicNoteAIStatuses())
 	if cursor != nil && !cursor.PublishedAt.IsZero() {
 		q = q.Where("(notes.published_at < ?) OR (notes.published_at = ? AND notes.id < ?)",
 			cursor.PublishedAt, cursor.PublishedAt, cursor.ID)
@@ -267,8 +267,8 @@ func (r *GormFeedRepo) GetNoteTypes(ctx context.Context, noteIDs []int64) (map[i
 func (r *GormFeedRepo) GetScoringFields(ctx context.Context, noteID int64) (*model.Note, error) {
 	var note model.Note
 	err := r.db.WithContext(ctx).Model(&model.Note{}).
-		Select("id", "author_id", "type", "like_count", "favorite_count", "comment_count", "published_at").
-		Where("id = ? AND status = ?", noteID, model.NoteStatusPublished).
+		Select("id", "author_id", "type", "like_count", "favorite_count", "comment_count", "published_at", "ai_quality_score").
+		Where("id = ? AND status = ? AND ai_status IN ?", noteID, model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		First(&note).Error
 	if err != nil {
 		return nil, err
@@ -386,7 +386,7 @@ func (r *GormFeedRepo) ListRecentByAuthor(ctx context.Context, authorID int64, l
 	err := r.db.WithContext(ctx).
 		Model(&model.Note{}).
 		Select("id", "author_id", "published_at").
-		Where("author_id = ? AND status = ?", authorID, model.NoteStatusPublished).
+		Where("author_id = ? AND status = ? AND ai_status IN ?", authorID, model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Order("published_at DESC").
 		Order("id DESC").
 		Limit(limit).
