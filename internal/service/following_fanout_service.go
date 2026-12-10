@@ -64,7 +64,7 @@ func (s *FollowingFanoutService) HandleNoteCreated(ctx context.Context, p events
 		}
 		return err
 	}
-	if note.Status != model.NoteStatusPublished {
+	if !note.IsPublic() {
 		return nil
 	}
 

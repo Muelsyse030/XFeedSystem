@@ -57,7 +57,6 @@ type NoteService struct {
 }
 
 const noteCacheTTL = 10 * time.Minute
-const authorNotesCacheTTL = 5 * time.Minute
 
 var mentionRe = regexp.MustCompile(`@([\p{L}\p{N}_-]{2,32})`)
 
@@ -117,6 +116,7 @@ func (s *NoteService) Create(userID int64, title, content string, images []strin
 		VideoURL:      strings.TrimSpace(videoURL),
 		ContentFormat: format,
 		PublishedAt:   time.Now(),
+		AIStatus:      model.NoteAIStatusPending,
 	}
 	if _, err := s.repo.Create(context.Background(), note, extractMentions(cursor.StripHTML(normalized))); err != nil {
 		return nil, err
@@ -140,21 +140,7 @@ func (s *NoteService) Create(userID int64, title, content string, images []strin
 }
 
 func (s *NoteService) ListByAuthorID(ctx context.Context, authorID, cursor int64, limit int) ([]*model.Note, error) {
-	if cursor == 0 && s.cache != nil {
-		var notes []*model.Note
-		if err := s.cache.GetJSON(ctx, cache.UserNotesKey(authorID, limit), &notes); err == nil {
-			return notes, nil
-		}
-	}
-
-	notes, err := s.repo.ListByAuthorID(ctx, authorID, cursor, limit)
-	if err != nil {
-		return nil, err
-	}
-	if cursor == 0 && s.cache != nil {
-		_ = s.cache.SetJSON(ctx, cache.UserNotesKey(authorID, limit), notes, authorNotesCacheTTL)
-	}
-	return notes, nil
+	return s.repo.ListByAuthorID(ctx, authorID, cursor, limit)
 }
 
 func (s *NoteService) GetByID(ctx context.Context, id int64) (*model.Note, error) {
@@ -197,12 +183,15 @@ func (s *NoteService) Like(ctx context.Context, noteID, userID int64) (bool, err
 	if userID <= 0 {
 		return false, ErrInvalidUserID
 	}
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, ErrNoteNotFound
 		}
 		return false, err
+	}
+	if !note.CanView(userID) {
+		return false, ErrNoteNotFound
 	}
 	if err := s.checkBlocked(ctx, userID, note.AuthorID); err != nil {
 		return false, err
@@ -219,12 +208,15 @@ func (s *NoteService) Unlike(ctx context.Context, noteID, userID int64) (bool, e
 	if userID <= 0 {
 		return false, ErrInvalidUserID
 	}
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, ErrNoteNotFound
 		}
 		return false, err
+	}
+	if !note.CanView(userID) {
+		return false, ErrNoteNotFound
 	}
 	deleted, err := s.repo.Unlike(ctx, noteID, userID, note.AuthorID)
 	if err != nil {
@@ -238,12 +230,15 @@ func (s *NoteService) Favorite(ctx context.Context, noteID, userID int64) (bool,
 	if userID <= 0 {
 		return false, ErrInvalidUserID
 	}
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, ErrNoteNotFound
 		}
 		return false, err
+	}
+	if !note.CanView(userID) {
+		return false, ErrNoteNotFound
 	}
 	if err := s.checkBlocked(ctx, userID, note.AuthorID); err != nil {
 		return false, err
@@ -260,12 +255,15 @@ func (s *NoteService) Unfavorite(ctx context.Context, noteID, userID int64) (boo
 	if userID <= 0 {
 		return false, ErrInvalidUserID
 	}
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return false, ErrNoteNotFound
 		}
 		return false, err
+	}
+	if !note.CanView(userID) {
+		return false, ErrNoteNotFound
 	}
 	deleted, err := s.repo.Unfavorite(ctx, noteID, userID, note.AuthorID)
 	if err != nil {
@@ -282,12 +280,15 @@ func (s *NoteService) ListFavorites(ctx context.Context, userID, cursor int64, l
 	return s.repo.FavoriteList(ctx, userID, cursor, limit)
 }
 func (s *NoteService) CreateComment(ctx context.Context, userID, noteID int64, content string) (*model.NoteComment, error) {
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNoteNotFound
 		}
 		return nil, err
+	}
+	if !note.CanView(userID) {
+		return nil, ErrNoteNotFound
 	}
 	if err := s.checkBlocked(ctx, userID, note.AuthorID); err != nil {
 		return nil, err
@@ -305,12 +306,15 @@ func (s *NoteService) CreateReply(ctx context.Context, userID, noteID, parentID,
 	if strings.TrimSpace(content) == "" {
 		return nil, ErrInvalidComment
 	}
-	note, err := s.GetByID(ctx, noteID)
+	note, err := s.GetByIDSkipCache(ctx, noteID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrNoteNotFound
 		}
 		return nil, err
+	}
+	if !note.CanView(userID) {
+		return nil, ErrNoteNotFound
 	}
 	if parentID > 0 {
 		parent, err := s.repo.GetCommentByID(ctx, parentID)
@@ -334,6 +338,17 @@ func (s *NoteService) CreateReply(ctx context.Context, userID, noteID, parentID,
 	}
 	s.invalidateNoteFeed(ctx, noteID)
 	return comment, nil
+}
+
+func (s *NoteService) CheckNoteVisibility(ctx context.Context, noteID, userID int64) error {
+	note, err := s.repo.GetByID(ctx, noteID)
+	if err != nil {
+		return err
+	}
+	if !note.CanView(userID) {
+		return ErrNoteNotFound
+	}
+	return nil
 }
 
 func (s *NoteService) ListCommentsByNoteID(ctx context.Context, noteID, cursor int64, limit int) ([]*model.NoteComment, error) {
@@ -523,7 +538,7 @@ func (s *NoteService) RestoreVersion(ctx context.Context, noteID, authorID, vers
 }
 
 func (s *NoteService) RecordRead(ctx context.Context, userID int64, note *model.Note) error {
-	if userID <= 0 || note.Status != model.NoteStatusPublished {
+	if userID <= 0 || !note.IsPublic() {
 		return nil
 	}
 	if s.block != nil && userID != note.AuthorID {
@@ -556,4 +571,8 @@ func (s *NoteService) NoteViewHistoryList(ctx context.Context, userID int64, raw
 	last := items[len(items)-1]
 	nextCursor := cursor.EncodeFeedCursor(time.UnixMicro(last.ViewedAtMicros), last.NoteID)
 	return items, nextCursor, nil
+}
+
+func (s *NoteService) GetByIDSkipCache(ctx context.Context, id int64) (*model.Note, error) {
+	return s.repo.GetByID(ctx, id)
 }

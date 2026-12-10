@@ -35,6 +35,19 @@ func decayFactor(hours float64) float64 {
 	return 1.0 / (1.0 + math.Sqrt(hours))
 }
 
+func qualityBoostFactor(score float64) float64 {
+	if math.IsNaN(score) {
+		return 1.0
+	}
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	return 0.5 + score/100.0
+}
+
 func baseScore(note *model.Note, now time.Time, stats *model.NoteStats) float64 {
 	interaction := float64(note.LikeCount)*WeightLike +
 		float64(note.FavoriteCount)*WeightFavorite +
@@ -43,9 +56,10 @@ func baseScore(note *model.Note, now time.Time, stats *model.NoteStats) float64 
 	hours := now.Sub(note.PublishedAt).Hours()
 	score := interaction * decayFactor(hours)
 
-	// 新内容保底热度：刚发布、零互动的笔记也能出现在首页，48h 内线性衰减
+	// 新内容保底热度：刚发布、零互动的笔记也能出现在首页，48h 内线性衰减；
+	// 叠加 AI 冷启动质量分倍率（50 分对应 1.0x，范围 [0.5x, 1.5x]）。
 	if hours < NewNoteBoostHours {
-		score += NewNoteBoost * (1 - hours/NewNoteBoostHours)
+		score += NewNoteBoost * qualityBoostFactor(note.AIQualityScore) * (1 - hours/NewNoteBoostHours)
 	}
 
 	if stats != nil {

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"XFeedSystem/internal/cache"
 	"XFeedSystem/internal/pkg/cursor"
 )
 
@@ -83,14 +82,6 @@ func anonymousFeedPage(pool []int64, position cursor.ForYouCursor, limit int) ([
 }
 
 func (s *FeedService) listForYouAnon(ctx context.Context, position cursor.ForYouCursor, limit int) (*FeedListResponse, error) {
-	key := cache.FeedAnonPageKey(position.Seed, position.Round, position.After, limit)
-	var response FeedListResponse
-	if err := s.cache.GetJSON(ctx, key, &response); err == nil {
-		if s.stats != nil {
-			s.stats.RecordImpressions(ctx, feedResponseIDs(&response))
-		}
-		return &response, nil
-	}
 	pool, err := s.anonymousFeedPool(ctx)
 	if err != nil {
 		return nil, err
@@ -101,7 +92,6 @@ func (s *FeedService) listForYouAnon(ctx context.Context, position cursor.ForYou
 		return nil, err
 	}
 	page.NextCursor = next
-	_ = s.cache.SetJSON(ctx, key, page, AnonPageCacheTTL)
 	if s.stats != nil {
 		s.stats.RecordImpressions(ctx, feedResponseIDs(page))
 	}

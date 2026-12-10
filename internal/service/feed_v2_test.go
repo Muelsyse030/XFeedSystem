@@ -152,6 +152,50 @@ func TestNewNoteBoostAtThirtyHours(t *testing.T) {
 	}
 }
 
+func TestQualityBoostFactor(t *testing.T) {
+	cases := []struct {
+		name string
+		in   float64
+		want float64
+	}{
+		{"negative clamped", -10, 0.5},
+		{"zero", 0, 0.5},
+		{"default 50", 50, 1.0},
+		{"max 100", 100, 1.5},
+		{"above 100 clamped", 150, 1.5},
+		{"nan fallback", math.NaN(), 1.0},
+	}
+	for _, tc := range cases {
+		if got := qualityBoostFactor(tc.in); math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("%s: qualityBoostFactor(%v) = %v, want %v", tc.name, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestBaseScoreAIQualityColdStart(t *testing.T) {
+	publishedAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	now := publishedAt.Add(1 * time.Hour)
+
+	low := baseScore(&model.Note{PublishedAt: publishedAt, AIQualityScore: 10}, now, nil)
+	mid := baseScore(&model.Note{PublishedAt: publishedAt, AIQualityScore: 50}, now, nil)
+	high := baseScore(&model.Note{PublishedAt: publishedAt, AIQualityScore: 90}, now, nil)
+	if !(high > mid && mid > low && low > 0) {
+		t.Fatalf("expected high > mid > low > 0, got high=%v mid=%v low=%v", high, mid, low)
+	}
+
+	// 默认 50 分与原保底公式保持一致
+	wantMid := NewNoteBoost * (1 - 1.0/NewNoteBoostHours)
+	if math.Abs(mid-wantMid) > 1e-9 {
+		t.Fatalf("mid score = %v, want %v", mid, wantMid)
+	}
+
+	// 超过 48h 后冷启动加权归零
+	afterCutoff := publishedAt.Add(NewNoteBoostHours * time.Hour)
+	if s := baseScore(&model.Note{PublishedAt: publishedAt, AIQualityScore: 95}, afterCutoff, nil); s != 0 {
+		t.Fatalf("score after cutoff = %v, want 0", s)
+	}
+}
+
 func randomFeedItems(rng *rand.Rand, size, authors int) []scoredFeedItem {
 	items := make([]scoredFeedItem, size)
 	for i := range items {

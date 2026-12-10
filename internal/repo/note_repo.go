@@ -5,6 +5,8 @@ import (
 	"XFeedSystem/internal/model"
 	"XFeedSystem/internal/outbox"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -39,6 +41,8 @@ type NoteRepo interface {
 	TrimNoteVersions(ctx context.Context, noteID int64, keep int) error
 	RecordRead(ctx context.Context, userID int64, noteID int64) error
 	GetHistoryList(ctx context.Context, userID int64, before *model.FeedCursor, limit int) ([]model.NoteHistoryItem, error)
+
+	UpdateAIStatusAndPublishi(ctx context.Context, noteID int64, authorID int64, aistatus string, airesult *model.AiReviewResult) (bool, error)
 }
 type GormNoteRepo struct {
 	db     *gorm.DB
@@ -70,14 +74,12 @@ func (r *GormNoteRepo) ListByAuthorID(ctx context.Context, authorID int64, curso
 	if limit <= 0 || limit > 50 {
 		limit = 10
 	}
-
 	db := r.db.WithContext(ctx).
-		Where("author_id = ? AND status = ?", authorID, model.NoteStatusPublished)
+		Where("author_id = ? AND status = ? AND ai_status IN ?", authorID, model.NoteStatusPublished, model.PublicNoteAIStatuses())
 
 	if cursor > 0 {
 		db = db.Where("id < ?", cursor)
 	}
-
 	var notes []*model.Note
 	err := db.Order("id DESC").
 		Limit(limit).
@@ -231,7 +233,7 @@ func (r *GormNoteRepo) FavoriteList(ctx context.Context, userID int64, cursor in
 	}
 	var notes []*model.Note
 	if err := r.db.WithContext(ctx).
-		Where("id IN ? AND status = ?", ids, model.NoteStatusPublished).
+		Where("id IN ? AND status = ? AND ai_status IN ?", ids, model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Find(&notes).Error; err != nil {
 		return nil, 0, err
 	}
@@ -456,10 +458,10 @@ func (r *GormNoteRepo) RecordRead(ctx context.Context, userID int64, noteID int6
 				),
 			}),
 		}).Create(map[string]any{
-			"user_id":        userID,
-			"note_id":        noteID,
-			"last_viewed_at": gorm.Expr("UTC_TIMESTAMP(6)"),
-		}).Error
+		"user_id":        userID,
+		"note_id":        noteID,
+		"last_viewed_at": gorm.Expr("UTC_TIMESTAMP(6)"),
+	}).Error
 }
 
 func (r *GormNoteRepo) GetHistoryList(ctx context.Context, userID int64, before *model.FeedCursor, limit int) ([]model.NoteHistoryItem, error) {
@@ -468,7 +470,7 @@ func (r *GormNoteRepo) GetHistoryList(ctx context.Context, userID int64, before 
 		Select("h.note_id, n.author_id, n.title, n.images, n.type, "+
 			"TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', h.last_viewed_at) AS viewed_at_micros").
 		Joins("JOIN notes n ON n.id = h.note_id").
-		Where("h.user_id = ? AND n.status = ?", userID, model.NoteStatusPublished).
+		Where("h.user_id = ? AND n.status = ? AND n.ai_status IN ?", userID, model.NoteStatusPublished, model.PublicNoteAIStatuses()).
 		Where("NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = ? AND b.blocked_id = n.author_id)", userID).
 		Where("NOT EXISTS (SELECT 1 FROM blocks b WHERE b.user_id = n.author_id AND b.blocked_id = ?)", userID)
 
@@ -485,4 +487,61 @@ func (r *GormNoteRepo) GetHistoryList(ctx context.Context, userID int64, before 
 	err := query.Order("h.last_viewed_at DESC, h.note_id DESC").
 		Limit(limit).Find(&items).Error
 	return items, err
+}
+
+func (r *GormNoteRepo) UpdateAIStatusAndPublishi(ctx context.Context, noteID int64, authorID int64, aistatus string, airesult *model.AiReviewResult) (bool, error) {
+	if noteID <= 0 {
+		return false, fmt.Errorf("note_id: %d is unauthorized", noteID)
+	}
+	if aistatus != model.NoteAIStatusPassed && aistatus != model.NoteAIStatusRejected {
+		return false, errors.New("aistatus is unauthorized")
+	}
+	if aistatus == model.NoteAIStatusPassed && airesult == nil {
+		return false, errors.New("passed note requires an AI enrichment result")
+	}
+	var tagsjson []byte
+	if aistatus == model.NoteAIStatusPassed {
+		var err error
+		tagsjson, err = json.Marshal(airesult.Tags)
+		if err != nil {
+			return false, fmt.Errorf("marshal AI tags: %w", err)
+		}
+	}
+
+	updated := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updates := map[string]any{
+			"ai_status": aistatus,
+		}
+		if aistatus == model.NoteAIStatusPassed {
+			updates["ai_tags"] = string(tagsjson)
+			updates["ai_summary"] = airesult.Summary
+			updates["ai_quality_score"] = airesult.QualityScore
+		}
+
+		res := tx.Model(model.Note{}).
+			Where("id = ? AND status = ? AND ai_status = ?", noteID, model.NoteStatusPublished, model.NoteAIStatusPending).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		if aistatus == model.NoteAIStatusPassed {
+			err := r.outbox.EnqueueTx(ctx, tx, events.NotePublished, events.Payload{
+				NoteID:   noteID,
+				AuthorID: authorID,
+			})
+			if err != nil {
+				return err
+			}
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
 }

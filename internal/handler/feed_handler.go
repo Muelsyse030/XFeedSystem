@@ -1,12 +1,9 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"XFeedSystem/internal/cache"
 	"XFeedSystem/internal/service"
@@ -44,91 +41,23 @@ func (h *FeedHandler) List(c *gin.Context) {
 
 	switch feedType {
 	case "foryou":
-		if service.ForYouV2Enabled() {
-			feedList, err := h.feedService.ListForYou(c.Request.Context(), cursorStr, limit, currentUserID)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"code": 5001, "message": err.Error()})
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": feedList})
-			return
-		}
-		// 首页/翻页：命中原始字节缓存时零序列化直接返回
-		cacheKey := ""
-		if h.cache != nil {
-			if cursorStr == "" {
-				cacheKey = cache.FeedForYouRawKey(currentUserID, limit)
-			} else {
-				cacheKey = cache.FeedPageRawKey(currentUserID, limit, cursorStr)
-			}
-			if body, err := h.cache.Get(c.Request.Context(), cacheKey); err == nil {
-				c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(body))
-				return
-			}
-		}
-
 		feedList, err := h.feedService.ListForYou(c.Request.Context(), cursorStr, limit, currentUserID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    5001,
-				"message": err.Error(),
-			})
+			c.JSON(http.StatusInternalServerError, gin.H{"code": 5001, "message": err.Error()})
 			return
 		}
-
-		resp := gin.H{"code": 0, "message": "ok", "data": feedList}
-		body, err := json.Marshal(resp)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"code":    5001,
-				"message": err.Error(),
-			})
-			return
-		}
-		if h.cache != nil && cacheKey != "" {
-			_ = h.cache.Set(c.Request.Context(), cacheKey, string(body), 10*time.Second)
-		}
-		c.Data(http.StatusOK, "application/json; charset=utf-8", body)
-		return
-
+		c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": feedList})
 	case "following":
-		uidValue, exists := c.Get("userID")
-		if !exists {
+		if currentUserID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{"code": 4010, "message": "unauthorized"})
 			return
 		}
-		userID, ok := uidValue.(int64)
-		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"code": 4011, "message": "invalid user id"})
-			return
-		}
-
-		// 3s 原始字节缓存：短 TTL 保新鲜，命中零序列化直接返回
-		// XFEED_FOLLOWING_RAW_CACHE=0 可关闭（穿透消融用）
-		cacheKey := ""
-		if h.cache != nil && os.Getenv("XFEED_FOLLOWING_RAW_CACHE") != "0" {
-			cacheKey = cache.FollowingRawKey(userID, limit, cursorStr)
-			if body, err := h.cache.Get(c.Request.Context(), cacheKey); err == nil {
-				c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(body))
-				return
-			}
-		}
-
-		feedList, err := h.feedService.ListFollowing(c.Request.Context(), userID, cursorStr, limit)
+		feedList, err := h.feedService.ListFollowing(c.Request.Context(), currentUserID, cursorStr, limit)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": 5002, "message": err.Error()})
 			return
 		}
-		body, err := json.Marshal(gin.H{"code": 0, "message": "ok", "data": feedList})
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"code": 5002, "message": err.Error()})
-			return
-		}
-		if h.cache != nil && cacheKey != "" {
-			_ = h.cache.Set(c.Request.Context(), cacheKey, string(body), 3*time.Second)
-		}
-		c.Data(http.StatusOK, "application/json; charset=utf-8", body)
-		return
+		c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": feedList})
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code":    4002,
