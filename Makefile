@@ -1,6 +1,8 @@
 APP_NAME := xfeed-api
+WORKER_NAME := xfeed-worker
 BUILD_DIR := build
 MAIN_PATH := ./cmd/api
+WORKER_PATH := ./cmd/worker
 PKG_NAME := $(APP_NAME)-$(shell date +%Y%m%d-%H%M%S).tar.gz
 
 .PHONY: help run build clean test lint migrate seed docker-up docker-down docker-migrate docker-build docker-up-prod package deploy
@@ -11,9 +13,10 @@ help: ## 显示帮助信息
 run: ## 直接运行服务
 	go run $(MAIN_PATH)/main.go
 
-build: ## 编译二进制文件
+build: ## 编译 API 与 Worker 二进制文件
 	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BUILD_DIR)/$(APP_NAME) $(MAIN_PATH)/main.go
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BUILD_DIR)/$(APP_NAME) $(MAIN_PATH)
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BUILD_DIR)/$(WORKER_NAME) $(WORKER_PATH)
 
 clean: ## 清理编译产物
 	rm -rf $(BUILD_DIR)
@@ -24,13 +27,16 @@ package: build ## 编译并打包为部署压缩包
 	@mkdir -p $(BUILD_DIR)/pkg/$(APP_NAME)/scripts
 	@mkdir -p $(BUILD_DIR)/pkg/$(APP_NAME)/deploy
 	cp $(BUILD_DIR)/$(APP_NAME) $(BUILD_DIR)/pkg/$(APP_NAME)/
+	cp $(BUILD_DIR)/$(WORKER_NAME) $(BUILD_DIR)/pkg/$(APP_NAME)/
 	cp configs/config.yaml $(BUILD_DIR)/pkg/$(APP_NAME)/configs/
 	cp migrations/*.sql $(BUILD_DIR)/pkg/$(APP_NAME)/migrations/
 	cp scripts/docker-compose.yaml $(BUILD_DIR)/pkg/$(APP_NAME)/scripts/
 	cp deploy/xfeed-api.service $(BUILD_DIR)/pkg/$(APP_NAME)/deploy/
+	cp deploy/xfeed-worker.service $(BUILD_DIR)/pkg/$(APP_NAME)/deploy/
 	cp deploy/install.sh $(BUILD_DIR)/pkg/$(APP_NAME)/deploy/
 	cp .env.example $(BUILD_DIR)/pkg/$(APP_NAME)/
 	chmod +x $(BUILD_DIR)/pkg/$(APP_NAME)/$(APP_NAME)
+	chmod +x $(BUILD_DIR)/pkg/$(APP_NAME)/$(WORKER_NAME)
 	chmod +x $(BUILD_DIR)/pkg/$(APP_NAME)/deploy/install.sh
 	cd $(BUILD_DIR)/pkg && tar czf ../$(PKG_NAME) $(APP_NAME)
 	@echo ""
