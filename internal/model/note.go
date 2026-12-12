@@ -11,6 +11,7 @@ const (
 	NoteAIStatusLegacy   = "LEGACY"
 	NoteAIStatusPassed   = "PASSED"
 	NoteAIStatusRejected = "REJECTED"
+	NoteAIStatusDegraded = "DEGRADED"
 )
 
 type Note struct {
@@ -33,16 +34,38 @@ type Note struct {
 	AISummary      string    `gorm:"column:ai_summary;size:255;not null;default:''" json:"-"`
 	AITags         []string  `gorm:"column:ai_tags;type:json;serializer:json" json:"-"`
 	AIQualityScore float64   `gorm:"column:ai_quality_score;type:decimal(5,2);not null;default:50.00" json:"-"`
+	ContentHash    string    `gorm:"column:content_hash;size:64;not null;default:'';index:idx_content_hash" json:"-"`
 }
 
 type AiReviewResult struct {
 	Tags         []string
 	Summary      string
 	QualityScore float64
+	ContentHash  string
+}
+
+type AIWorkflowRun struct {
+	ID               int64     `gorm:"primaryKey"`
+	NoteID           int64     `gorm:"column:note_id;not null;index:idx_note_id;uniqueIndex:uk_note_trace,priority:1"`
+	TraceID          string    `gorm:"column:trace_id;size:64;not null;uniqueIndex:uk_note_trace,priority:2"`
+	Status           string    `gorm:"column:status;size:20;not null"`
+	CacheHit         bool      `gorm:"column:cache_hit;not null;default:false"`
+	AuditRoute       string    `gorm:"column:audit_route;size:20;not null;default:''"`
+	PromptTokens     int       `gorm:"column:prompt_tokens;not null;default:0"`
+	CompletionTokens int       `gorm:"column:completion_tokens;not null;default:0"`
+	LatencyMs        int       `gorm:"column:latency_ms;not null;default:0"`
+	DegradeReason    string    `gorm:"column:degrade_reason;size:128;not null;default:''"`
+	ErrorMessage     string    `gorm:"column:error_message;type:text"`
+	CreatedAt        time.Time `gorm:"column:created_at;not null"`
+	UpdatedAt        time.Time `gorm:"column:updated_at;not null"`
+}
+
+func (AIWorkflowRun) TableName() string {
+	return "ai_workflow_runs"
 }
 
 func PublicNoteAIStatuses() []string {
-	return []string{NoteAIStatusLegacy, NoteAIStatusPassed}
+	return []string{NoteAIStatusLegacy, NoteAIStatusPassed, NoteAIStatusDegraded}
 }
 
 func (n Note) IsPublic() bool {

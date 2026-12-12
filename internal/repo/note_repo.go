@@ -43,6 +43,7 @@ type NoteRepo interface {
 	GetHistoryList(ctx context.Context, userID int64, before *model.FeedCursor, limit int) ([]model.NoteHistoryItem, error)
 
 	UpdateAIStatusAndPublishi(ctx context.Context, noteID int64, authorID int64, aistatus string, airesult *model.AiReviewResult) (bool, error)
+	CreateAIWorkflowRun(ctx context.Context, run *model.AIWorkflowRun) error
 }
 type GormNoteRepo struct {
 	db     *gorm.DB
@@ -493,14 +494,15 @@ func (r *GormNoteRepo) UpdateAIStatusAndPublishi(ctx context.Context, noteID int
 	if noteID <= 0 {
 		return false, fmt.Errorf("note_id: %d is unauthorized", noteID)
 	}
-	if aistatus != model.NoteAIStatusPassed && aistatus != model.NoteAIStatusRejected {
+	if aistatus != model.NoteAIStatusPassed && aistatus != model.NoteAIStatusRejected && aistatus != model.NoteAIStatusDegraded {
 		return false, errors.New("aistatus is unauthorized")
 	}
-	if aistatus == model.NoteAIStatusPassed && airesult == nil {
-		return false, errors.New("passed note requires an AI enrichment result")
+	shouldPublish := aistatus == model.NoteAIStatusPassed || aistatus == model.NoteAIStatusDegraded
+	if shouldPublish && airesult == nil {
+		return false, errors.New("published/degraded note requires an AI enrichment result")
 	}
 	var tagsjson []byte
-	if aistatus == model.NoteAIStatusPassed {
+	if shouldPublish {
 		var err error
 		tagsjson, err = json.Marshal(airesult.Tags)
 		if err != nil {
@@ -513,7 +515,10 @@ func (r *GormNoteRepo) UpdateAIStatusAndPublishi(ctx context.Context, noteID int
 		updates := map[string]any{
 			"ai_status": aistatus,
 		}
-		if aistatus == model.NoteAIStatusPassed {
+		if airesult != nil && strings.TrimSpace(airesult.ContentHash) != "" {
+			updates["content_hash"] = strings.TrimSpace(airesult.ContentHash)
+		}
+		if shouldPublish {
 			updates["ai_tags"] = string(tagsjson)
 			updates["ai_summary"] = airesult.Summary
 			updates["ai_quality_score"] = airesult.QualityScore
@@ -528,7 +533,7 @@ func (r *GormNoteRepo) UpdateAIStatusAndPublishi(ctx context.Context, noteID int
 		if res.RowsAffected == 0 {
 			return nil
 		}
-		if aistatus == model.NoteAIStatusPassed {
+		if shouldPublish {
 			err := r.outbox.EnqueueTx(ctx, tx, events.NotePublished, events.Payload{
 				NoteID:   noteID,
 				AuthorID: authorID,
@@ -544,4 +549,38 @@ func (r *GormNoteRepo) UpdateAIStatusAndPublishi(ctx context.Context, noteID int
 		return false, err
 	}
 	return updated, nil
+}
+
+func (r *GormNoteRepo) CreateAIWorkflowRun(ctx context.Context, run *model.AIWorkflowRun) error {
+	if run == nil {
+		return errors.New("ai workflow run is nil")
+	}
+	if run.NoteID <= 0 {
+		return errors.New("invalid note_id")
+	}
+	traceID := strings.TrimSpace(run.TraceID)
+	if traceID == "" {
+		return errors.New("trace_id is empty")
+	}
+
+	row := *run
+	row.TraceID = truncateRunes(traceID, 64)
+	row.Status = truncateRunes(strings.TrimSpace(row.Status), 20)
+	row.AuditRoute = truncateRunes(strings.TrimSpace(row.AuditRoute), 20)
+	row.DegradeReason = truncateRunes(strings.TrimSpace(row.DegradeReason), 128)
+
+	if err := r.db.WithContext(ctx).
+		Clauses(clause.OnConflict{DoNothing: true}).
+		Create(&row).Error; err != nil {
+		return err
+	}
+	run.ID = row.ID
+	return nil
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if runes := []rune(s); len(runes) > maxLen {
+		return string(runes[:maxLen])
+	}
+	return s
 }

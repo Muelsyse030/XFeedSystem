@@ -47,3 +47,14 @@ event:
   counter:
     flush_interval_ms: 2000
     flush_batch_size: 500
+
+ai:
+  base_url: "http://127.0.0.1:18081"
+  api_key: ""
+  small_model: "mock-small"
+  large_model: "mock-large"
+  use_json_schema: true
+  rps: 10
+  burst: 20
+  max_retries: 3
+  per_attempt_timeout_ms: 8000

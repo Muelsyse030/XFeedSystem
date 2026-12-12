@@ -38,6 +38,7 @@ func InitDB(dsn string) *gorm.DB {
 		&model.Topic{},
 		&model.NoteTopic{},
 		&model.NoteStats{},
+		&model.AIWorkflowRun{},
 		&outbox.Event{},
 	); err != nil {
 		panic("自动迁移失败: " + err.Error())
