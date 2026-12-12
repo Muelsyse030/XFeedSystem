@@ -122,6 +122,31 @@ func TestOpenAIClient_ChatJSON_BaseURLWithV1AndJSONObject(t *testing.T) {
 	}
 }
 
+func TestOpenAIClient_ChatJSON_DisableJSONSchemaFallsBackToJSONObject(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(srv.URL, "key", srv.Client())
+	client.SetUseJSONSchema(false)
+	_, _, err := client.ChatJSON(context.Background(), ChatRequest{
+		Model:          "deepseek-chat",
+		UserPrompt:     "test",
+		JSONSchemaName: "audit",
+		JSONSchema:     map[string]any{"type": "object"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	rf, ok := gotBody["response_format"].(map[string]any)
+	if !ok || rf["type"] != "json_object" {
+		t.Fatalf("expected json_object fallback when UseJSONSchema=false, got %#v", gotBody["response_format"])
+	}
+}
+
 func TestOpenAIClient_ChatJSON_APIErrorRetryability(t *testing.T) {
 	cases := []struct {
 		name          string
