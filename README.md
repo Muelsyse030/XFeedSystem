@@ -1,6 +1,6 @@
 # XFeedSystem
 
-XFeedSystem 是一个基于 Go 和 Gin 的内容社区后端。它提供**推荐流 V2**、**关注时间线**和 Meilisearch 全文搜索，支持图文与视频笔记、阅读历史、话题、评论、收藏、通知和站内信。API 处理请求，独立 Worker 通过事务性 Outbox 和 Redis Streams 处理 Feed 更新、搜索索引、通知与计数。前端为 React SPA（`xfeed-discover-page-source`）。
+XFeedSystem 是一个基于 Go 和 Gin 的内容社区后端。它提供**推荐流 V2**、**关注时间线**、**异步 AI 内容处理 Workflow** 和 Meilisearch 全文搜索，支持图文与视频笔记、阅读历史、话题、评论、收藏、通知和站内信。API 处理请求，独立 Worker 通过事务性 Outbox 和 Redis Streams 处理 AI 审核与增强、Feed 更新、搜索索引、通知与计数。前端为 React SPA（`xfeed-discover-page-source`）。
 
 ## 技术栈
 
@@ -8,7 +8,8 @@ XFeedSystem 是一个基于 Go 和 Gin 的内容社区后端。它提供**推荐
 |---|---|
 | API | Go 1.24 · Gin · GORM（PrepareStmt 预编译） |
 | 存储 | MySQL 8（Docker）· Redis 7（Docker） |
-| 事件 | 事务性 Outbox（MySQL）· Redis Streams（feed/search/notify/counter 四消费组） |
+| 事件 | 事务性 Outbox（MySQL）· Redis Streams（feed/search/ai/notify/counter 五消费组 + AI DLQ） |
+| AI | OpenAI 兼容协议（DeepSeek / 通义千问 / OpenAI）· 4 节点固定 DAG · 限流/重试/熔断/自修复 |
 | 搜索 | Meilisearch（Docker） |
 | 部署 | nginx（TLS/反代/keepalive）· systemd · Docker Compose |
 | 文件 | 腾讯云 COS |
@@ -24,30 +25,47 @@ graph LR
     A --> S[Meilisearch]
     A --> O[COS]
     N --> D[前端 dist]
-    W[xfeed-worker] -->|批量轮询 outbox_events| M
-    W -->|Redis Streams 四消费组 + 计数落库| R
+    W[xfeed-worker] -->|批量轮询 outbox_events + AI 回写| M
+    W -->|Redis Streams 五消费组 + 计数/AI缓存/DLQ| R
     W --> S
+    W -->|OpenAI 兼容 HTTP| L[LLM API / mock-llm]
 ```
 
 ## 核心设计：事件驱动（Outbox + Redis Streams）
 
-写请求在 API 进程完成业务写入，所有“副作用”（Feed 打分、Following Fanout、搜索索引、通知、互动计数）由独立 worker 进程异步消费事件完成：
+写请求在 API 进程完成业务写入，所有“副作用”（AI 审核增强、Feed 打分、Following Fanout、搜索索引、通知、互动计数）由独立 worker 进程异步消费事件完成：
 
-- **事务性 Outbox**：业务写入与事件在同一个 MySQL 事务里提交（`outbox_events` 表）；点赞/收藏/评论/关注/笔记增删改都会同事务写一条事件，不丢事件。入队只 INSERT 一次，EventID 由 Relay 领取时注入。
+- **事务性 Outbox**：业务写入与事件在同一个 MySQL 事务里提交（`outbox_events` 表）；点赞/收藏/评论/关注/笔记增删改以及 AI 审核通过/降级后的 `note.published` 都会同事务写一条事件，不丢事件。入队只 INSERT 一次，EventID 由 Relay 领取时注入。
 - **Relay**：worker 周期领取待发布事件（`SKIP LOCKED` 防止多实例互抢），按批 Pipeline `XADD` 到 Redis Streams 后**批量标记已发布**；发布失败整批累加重试次数（`attempts`）。批量与间隔走 `config.yaml` 的 `event.relay` 配置（默认 500 条/100ms）。
-- **消费组**：`xfeed:feed` / `xfeed:search` / `xfeed:notify` / `xfeed:counter` 四个消费组各自独立推进游标、互不拖累；批量 `XReadGroup`（默认 64 条）+ 批量 `XAck`，失败消息不 ack、留在 pending 由 `XAutoClaim` 恢复。
+- **消费组**：`xfeed:feed` / `xfeed:search` / `xfeed:ai` / `xfeed:notify` / `xfeed:counter` 五个消费组各自独立推进游标、互不拖累；批量 `XReadGroup`（默认 64 条）+ 批量 `XAck`，失败消息不 ack、留在 pending 由 `XAutoClaim` 恢复。
 - **职责划分**：
-  - feed 组维护全局打分 ZSET 并驱动 Following Fanout。回退旧推荐流时继续清理旧版页缓存。
-  - search 组：回读 MySQL（真相源）同步 Meilisearch；
+  - ai 组：消费 `note.created`，执行异步 AI Workflow，乐观条件更新 `notes`（`PENDING → PASSED / REJECTED / DEGRADED`）并记录 `ai_workflow_runs`；仅 `PASSED` 与 `DEGRADED` 写入 `note.published` Outbox 事件，`REJECTED` 不公开；
+  - feed 组：消费 `note.published` / 变更 / 互动事件，维护全局打分 ZSET 并驱动 Following Fanout。回退旧推荐流时继续清理旧版页缓存；
+  - search 组：回读 MySQL（真相源）同步 Meilisearch（包含 `ai_summary`、`ai_tags`、`ai_quality_score`）；
   - notify 组：整批去重创建站内通知与 @提及，未读数走 Redis Pipeline；
   - counter 组：把点赞/收藏/一级评论事件**聚合后 INCRBY** 进 Redis 计数键，再由独立 Flusher 每 2s 批量 `CASE WHEN` 落库（失败回滚 Redis，不丢计数）。
-- **幂等**：通知幂等 = `notifications` 表 `(event_id, user_id)` 数据库唯一约束 + `ON CONFLICT DO NOTHING` 批量插入；计数幂等 = `cntdedup:{event_id}`（`SET NX`，24h），消费前先去重再聚合。
-- **配置化与监控**：relay/consumer/counter 参数集中在 `config.yaml` 的 `event` 段；worker 每 10s 打点 outbox 积压与各消费组 `XPENDING`。
+- **幂等**：AI 幂等 = Redis `xfeed:ai:idem:{note_id}:{event_id}`（`SET NX`，5m）+ MySQL `ai_status = 'PENDING'` 条件更新 + `ai_workflow_runs (note_id, trace_id)` 唯一约束；通知幂等 = `notifications` 表 `(event_id, user_id)` 数据库唯一约束 + `ON CONFLICT DO NOTHING` 批量插入；计数幂等 = `cntdedup:{event_id}`（`SET NX`，24h），消费前先去重再聚合。
+- **配置化与监控**：relay/consumer/counter 参数集中在 `config.yaml` 的 `event` 段，AI 参数在 `ai` 段；worker 每 10s 打点 outbox 积压与各消费组 `XPENDING`（含 `pending_ai`）。
 - **多实例安全**：计数器落库与打分周期重算收归 worker，API 多实例不会重复执行。
+
+## 核心设计：异步 AI 内容处理 Workflow
+
+发帖接口 `POST /notes` 只将新笔记标为 `PENDING` 并写入 Outbox，毫秒级返回（主链路零阻塞）；独立 Worker 中的 `xfeed:ai` 消费组执行固定 4 节点 DAG（`internal/workflow`）：
+
+1. **节点 1（文本规整 + 敏感词 + 内容 Hash 缓存）**：纯文本/富文本去 HTML 与空白规整 → 计算 SHA-256 `content_hash` → 本地敏感词规则短路拦截（`RULE`，0 Token）→ 查询 Redis 缓存 `xfeed:ai:cache:{content_hash}`，命中直接 0 Token 复用结果（仅缓存确定性终态 `PASSED` / `REJECTED`，绝不缓存 `DEGRADED`）。
+2. **节点 2（分级安全审核）**：先由 `SmallModel` 初筛，仅当返回 `UNCERTAIN` 或置信度低于 `0.80` 时升级至 `LargeModel` 复核；审核拒绝（`REJECT`）时短路终止，跳过耗时的节点 3。
+3. **节点 3（并发内容理解）**：使用标准库并发控制同时执行“话题打标（1~5 个标签）”和“摘要 + 冷启动质量分（0~100）”，任一子任务失败立即取消另一侧并保留根因错误，耗时从串行压缩至并行 `max(t1, t2)`。
+4. **节点 4（落库、降级与下游联动）**：
+   - **可见性隔离**：`PublicNoteAIStatuses()` 仅放行 `LEGACY` / `PASSED` / `DEGRADED`，Feed、搜索、主页、收藏、阅读历史与游客详情自动过滤 `PENDING` 与 `REJECTED`（作者本人可见）；
+   - **搜索与冷启动联动**：`ai_tags` 与 `ai_summary` 写入 Meilisearch 参与全文检索；`ai_quality_score` 乘入推荐流 V2 新笔记 48 小时冷启动加权（范围 `[0.5x, 1.5x]`，50 分对应 `1.0x`）；
+   - **不稳定 LLM 治理（`internal/llm` 装饰器）**：纯标准库实现令牌桶限流、单次超时、指数退避 + Equal Jitter 重试（仅重试 429/5xx/超时，4xx 业务错与 `context.Canceled` 不重试）、三态熔断器（`Closed / Open / Half-Open`，含 `generation` 防旧请求串台）以及 `ChatTyped` 结构化输出强校验 + 最多 1 次自修复；
+   - **优雅降级与追踪**：上游宕机、熔断打开或自修复失败时降级为 `DEGRADED`（规则提取默认标签/摘要 + 默认分 `50.0`），笔记照常发布不阻塞主业务，同时写入 `ai_workflow_runs`（记录路由、缓存命中、Token 消耗、耗时、降级原因）并将消息写入死信流 `xfeed:events:dlq`。
+
+完整设计见[异步 AI Workflow 开发文档](docs/xfeed_ai_workflow_dev_doc.md)。
 
 ## 核心设计：推荐流 V2（`foryou`）
 
-推荐流从共享的 Redis ZSET `feed:engine:v1:0` 取基础分最高的 1,000 条已发布笔记作为候选。基础分由互动量、时间衰减、48 小时新笔记保底分和阅读转化率计算。Worker 根据事件更新单条分数，每 5 分钟对账并重算仍处于保底期的笔记。API 实例通过 Redis 协调全局榜单重建。
+推荐流从共享的 Redis ZSET `feed:engine:v1:0` 取基础分最高的 1,000 条已发布笔记作为候选。基础分由互动量、时间衰减、48 小时新笔记保底分（叠加 `ai_quality_score` 冷启动倍率 `[0.5x, 1.5x]`，默认 50 分对应 `1.0x`）和阅读转化率计算。Worker 根据事件更新单条分数，每 5 分钟对账并重算仍处于保底期的笔记。API 实例通过 Redis 协调全局榜单重建。
 
 - **登录用户**按关注作者、关注话题和类型偏好排序，用曝光疲劳度降低重复展示的内容权重。最近 2 小时曝光过的笔记排在新鲜候选之后。多样性重排分散同作者、同话题与同类型内容，候选充足时从未曝光内容中选出探索位。
 - **登录分页**按用户的 Redis 会话快照读取。快照保留 30 分钟，翻页时续期，3 秒内的重复首页请求可复用快照。每次返回时重新检查笔记可见性与双向拉黑关系。单轮结束后可生成新一轮，最多 3 轮。
@@ -75,12 +93,13 @@ V2 默认启用。设置 `XFEED_FORYOU_V2=0` 可回退旧推荐流，API 和 Wor
 | 功能 | 说明 |
 |---|---|
 | 笔记 | 富文本（白名单清洗）/ 视频 / 多图；正文首图自动作为封面；编辑自动留档，作者可查看/恢复最近 50 个版本 |
-| 推荐流 V2 | 登录用户使用个性化会话快照，游客使用随机种子分页 |
+| AI 审核与增强 | 异步安全审核（`REJECTED` 仅作者可见）、自动提取话题标签/摘要/冷启动质量分、内容 Hash 缓存、限流熔断降级与执行追踪 |
+| 推荐流 V2 | 登录用户使用个性化会话快照，游客使用随机种子分页，新帖叠加 AI 质量分冷启动加权 |
 | 关注 Feed | 关注的人时间线，Redis Timeline 混合 Fanout（写扩散 + 大 V 拉取），游标分页 |
 | 阅读历史 | 登录后打开已发布笔记时记录最近阅读时间，重复打开更新同一条记录 |
 | 互动 | 点赞、收藏、评论、关注、拉黑（计数异步聚合落库） |
 | 话题 | 正文 `#话题` 自动提取，热度榜/搜索；可关注话题，关注话题的内容在 Feed 中加权 ×1.5 |
-| 搜索 | Meilisearch 全文搜索（标题/内容/作者）+ 用户按用户名前缀搜索 |
+| 搜索 | Meilisearch 全文搜索（标题/内容/AI 摘要/AI 标签）+ 用户按用户名前缀搜索 |
 | 通知 | 点赞/评论/回复/关注/@提及站内通知（批量去重创建），未读数、已读管理 |
 | Feed 不感兴趣 | 隐藏单条笔记，按类型降低个性化权重，支持撤销 |
 | 站内信 | 发信（幂等键防重）、会话列表、与单用户聊天、未读数、已读、双向软删 |
@@ -91,21 +110,24 @@ V2 默认启用。设置 `XFEED_FORYOU_V2=0` 可回退旧推荐流，API 和 Wor
 
 ```
 cmd/api/           # API 入口
-cmd/worker/        # worker 进程（outbox relay + 四消费组 + counter 落库/flusher）
+cmd/worker/        # worker 进程（outbox relay + 五消费组 + counter 落库/flusher）
+cmd/mock-llm/      # 本地故障注入 Mock LLM 服务（兼容 /v1/chat/completions）
 configs/           # config.yaml + 数据库初始化
 internal/
-  cache/           # Redis 封装（Feed ZSET、推荐流会话与曝光、关注时间线、计数）
-  events/          # 事件契约（类型与 Payload）
+  cache/           # Redis 封装（Feed ZSET、推荐流会话与曝光、关注时间线、计数、AI 缓存/幂等锁）
+  events/          # 事件契约（类型、DLQ 与 Payload）
   handler/         # Gin handlers（含原始字节缓存逻辑）
+  llm/             # OpenAI 兼容客户端 + 限流/重试/熔断装饰器 + Structured Output 校验自修复
   middleware/      # JWT、管理员鉴权、慢请求/错误日志
-  model/           # GORM 模型
+  model/           # GORM 模型（含 AIWorkflowRun）
   outbox/          # 事务性 Outbox（事件写入 + relay）
-  pkg/cursor/      # 游标编解码（推荐流会话 / 时间游标等）
+  pkg/cursor/      # 游标编解码（推荐流会话 / 时间游标 / HTML 清洗与摘要截断）
   queue/           # Redis Streams 消费组（单条/批量消费）
   repo/            # 数据访问层
   routers/         # 路由注册 + pprof 开关
   service/         # 业务逻辑（Feed 引擎、关注 Fanout/时间线、通知批量、站内信、举报等）
-deploy/            # 生产 Docker Compose、systemd 单元、安装脚本
+  workflow/        # 异步 AI 4 节点固定 DAG（敏感词/缓存、分级审核、并发增强、降级兜底）
+deploy/            # 生产 Docker Compose、API/Worker systemd 单元、安装脚本
 migrations/        # SQL 迁移
 scripts/           # 本地 Docker Compose 和测试数据脚本
 ```
@@ -126,18 +148,36 @@ docker compose -f scripts/docker-compose.yaml up -d
 make docker-migrate
 ```
 
-已有数据库按编号补跑未执行的迁移。从已执行 `016` 的版本升级时，执行 [`017_read_history.sql`](migrations/017_read_history.sql) 创建阅读历史表。
+已有数据库按编号补跑未执行的迁移。升级至阅读历史与异步 AI Workflow 版本时，依次执行 [`017_read_history.sql`](migrations/017_read_history.sql) 和 [`018_ai_workflow.sql`](migrations/018_ai_workflow.sql)（为 `notes` 扩展 AI 字段、把旧笔记标为 `LEGACY`，并创建 `ai_workflow_runs` 表）。
 
-### 运行 API 和 Worker
+### 运行 API、Worker 与 AI 服务
 
-在两个终端分别运行以下命令。
+**方式 1：本地零成本联调 / 故障注入（默认连接 `cmd/mock-llm`）**
+
+在三个终端分别运行：
 
 ```bash
+go run ./cmd/mock-llm
 XFEED_COS_ENABLE=false make run
 go run ./cmd/worker
 ```
 
-默认连接地址在 [`configs/config.yaml`](configs/config.yaml) 中。若修改了本地依赖的地址或密码，在两个进程的环境中设置相应的 `XFEED_*` 变量。事件批量大小和刷库间隔由 `event` 段配置，访问日志可用 `XFEED_REQUEST_LOG=0` 关闭。
+`cmd/mock-llm` 默认监听 `:18081`，支持环境变量注入延迟、随机 `429/502`、脏 JSON 与宕机：`MOCK_LATENCY_MS=800,2500`、`MOCK_ERROR_RATE=0.10`、`MOCK_BAD_JSON_RATE=0.05`、`MOCK_DOWN=true`。
+
+**方式 2：连接真实大模型（如 DeepSeek / 通义千问 / OpenAI）**
+
+无需修改代码，启动 Worker 前通过 `XFEED_AI_*` 环境变量（或在项目根目录 `.env` 中写入 `XFEED_AI_API_KEY`）覆盖即可：
+
+```bash
+XFEED_AI_BASE_URL=https://api.deepseek.com \
+XFEED_AI_API_KEY=your_api_key \
+XFEED_AI_SMALL_MODEL=deepseek-chat \
+XFEED_AI_LARGE_MODEL=deepseek-chat \
+XFEED_AI_USE_JSON_SCHEMA=false \
+go run ./cmd/worker
+```
+
+默认连接地址在 [`configs/config.yaml`](configs/config.yaml) 中。若修改了本地依赖的地址或密码，在两个进程的环境中设置相应的 `XFEED_*` 变量。事件批量大小和刷库间隔由 `event` 段配置，AI 限流/超时/重试由 `ai` 段配置，访问日志可用 `XFEED_REQUEST_LOG=0` 关闭。
 
 启动后访问 `http://localhost:8000/health/ready` 检查 API 依赖是否就绪。
 
@@ -145,7 +185,12 @@ go run ./cmd/worker
 
 ### Docker Compose
 
-复制 [`.env.example`](.env.example) 为 `.env` 并填写生产配置。MySQL DSN、Redis 和 Meilisearch 分别使用 `mysql:3306`、`redis:6379`、`http://meilisearch:7700`。设置 `MYSQL_ROOT_PASSWORD`、`MEILI_MASTER_KEY`、匹配的 `XFEED_MEILISEARCH_API_KEY` 和 `XFEED_JWT_SECRET`。启用上传时配置腾讯云 COS，关闭上传时设置 `XFEED_COS_ENABLE=false`。
+复制 [`.env.example`](.env.example) 为 `.env`（建议 `chmod 600 .env`）并填写生产配置。MySQL DSN、Redis 和 Meilisearch 分别使用 `mysql:3306`、`redis:6379`、`http://meilisearch:7700`。设置 `MYSQL_ROOT_PASSWORD`、`MEILI_MASTER_KEY`、匹配的 `XFEED_MEILISEARCH_API_KEY` 和 `XFEED_JWT_SECRET`。启用上传时配置腾讯云 COS，关闭上传时设置 `XFEED_COS_ENABLE=false`。
+
+AI 配置通过 `.env` 中的 `XFEED_AI_*` 变量**仅透传给 `worker` 容器**（`api` 容器不持有大模型密钥）：
+- DeepSeek：`XFEED_AI_BASE_URL=https://api.deepseek.com`，`XFEED_AI_SMALL_MODEL=deepseek-chat`，`XFEED_AI_USE_JSON_SCHEMA=false`
+- 通义千问：`XFEED_AI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`，`XFEED_AI_SMALL_MODEL=qwen-turbo`，`XFEED_AI_LARGE_MODEL=qwen-max`，`XFEED_AI_USE_JSON_SCHEMA=false`
+- OpenAI：`XFEED_AI_BASE_URL=https://api.openai.com`，`XFEED_AI_SMALL_MODEL=gpt-4o-mini`，`XFEED_AI_LARGE_MODEL=gpt-4o`，`XFEED_AI_USE_JSON_SCHEMA=true`
 
 ```bash
 compose() { docker compose --env-file .env -f deploy/docker-compose.prod.yaml "$@"; }
@@ -163,7 +208,7 @@ compose up -d --wait mysql
 )
 ```
 
-迁移成功后启动 API、Worker 和其余依赖。API 和 Worker 由同一个 Dockerfile 构建，默认共同启用推荐流 V2。
+迁移成功后启动 API、Worker 和其余依赖。API 和 Worker 由同一个 Dockerfile 构建，镜像内置 `ca-certificates`，默认共同启用推荐流 V2。
 
 ```bash
 compose up -d --build
@@ -173,7 +218,7 @@ compose logs -f worker
 
 ### 二进制与 systemd
 
-`make deploy SERVER=user@host` 打包 API、配置、迁移与 systemd 单元，上传后通过仓库自带的 `deploy/install.sh update` 重启 API。部署前在目标库应用待执行的 SQL 迁移。另用 `go build -o build/xfeed-worker ./cmd/worker` 编译 Worker 并为它配置 systemd 服务，使两个进程使用一致的数据库、Redis、Meilisearch 和推荐流开关配置。现有 nginx 部署可继续通过 `/api/` 反代 API 的 8000 端口，并提供 TLS 终止和连接复用。
+`make deploy SERVER=user@host` 会同时编译打包 `xfeed-api` 与 `xfeed-worker`、配置、迁移及双 systemd 单元（[`deploy/xfeed-api.service`](deploy/xfeed-api.service) 与 [`deploy/xfeed-worker.service`](deploy/xfeed-worker.service)），上传后通过 `deploy/install.sh update` 自动平滑更新并重启两个服务。部署前在目标库应用待执行的 SQL 迁移，并按 [`.env.example`](.env.example) 在 `/opt/xfeed/.env` 中配置数据库、Redis、Meilisearch 与 `XFEED_AI_*` 环境变量。现有 nginx 部署可继续通过 `/api/` 反代 API 的 8000 端口，并提供 TLS 终止和连接复用。
 
 ## API 概览
 
@@ -247,7 +292,7 @@ compose logs -f worker
 生产环境只记录慢请求（>500ms）和错误（status>=400），见 `internal/middleware/logger.go`；压测时可用 `XFEED_REQUEST_LOG=0` 关闭访问日志。
 
 ```bash
-journalctl -u xfeed-api -f
+journalctl -u xfeed-api -u xfeed-worker -f
 ```
 
 ### pprof
@@ -265,7 +310,7 @@ go tool pprof -http=:8081 /tmp/cpu.pprof
 
 - 全局基础分使用 `feed:engine:v1:0`，由 Worker 增量更新。API 多实例通过 Redis 协调重建。
 - 推荐流 V2 使用 `feed:sess:{uid}:{sid}` 缓存会话快照，`feed:sess:last:{uid}` 支持首页短时复用，`feed:seen:{uid}` 保留最近曝光记录（最多 2,000 条，TTL 7 天）。游客页面使用 `feed:anon:page:*`。
-- 事件流：Redis Streams `xfeed:events`，消费组 `xfeed:feed` / `xfeed:search` / `xfeed:notify` / `xfeed:counter`；通知幂等依赖 `notifications (event_id, user_id)` 唯一约束；计数键 `counter:like|favorite|comment:{noteID}`，去重键 `cntdedup:{eventID}`。
+- 事件流：Redis Streams `xfeed:events`，消费组 `xfeed:feed` / `xfeed:search` / `xfeed:ai` / `xfeed:notify` / `xfeed:counter`；AI 缓存键 `xfeed:ai:cache:{content_hash}`（TTL 24h），消费幂等锁 `xfeed:ai:idem:{note_id}:{event_id}`（TTL 5m），降级死信流 `xfeed:events:dlq`；通知幂等依赖 `notifications (event_id, user_id)` 唯一约束；计数键 `counter:like|favorite|comment:{noteID}`，去重键 `cntdedup:{eventID}`。
 - 关注 Timeline：`feed:following:{uid}` / `feed:author:{aid}`（毫秒时间戳 ZSET，各保留最近 800 条）。
 - 字节缓存包括 `feed:following:raw:*`、`note:detail:raw:*` 和 `user:profile:raw:*`。`feed:foryou:raw:*`、`feed:page:raw:*` 和 `feed:user:*:rank` 服务于旧版推荐流。
 
@@ -275,4 +320,5 @@ go tool pprof -http=:8081 /tmp/cpu.pprof
 - `following` 关注时间线：Redis 冷启动首请求走 MySQL SQL 分页兜底，并异步物化 Timeline；Redis 恢复后自动切回。
 - 登录用户详情接口（含 is_liked/is_favorited）不走字节缓存。
 - 登录推荐流快照过期后会重新排序，后续页面可能出现已看过的内容。
-- 事件发布失败仅靠轮询重试（`attempts` 计数），暂无死信队列与告警。
+- 事件发布失败靠轮询重试（`attempts` 计数）；AI 降级笔记已写入 `xfeed:events:dlq`，但低峰自动补偿重跑任务与告警尚未实现。
+- `xfeed:ai` 消费组当前按消费批次顺序处理单条消息，后续可通过有界并发协程池提升大模型调用吞吐。
