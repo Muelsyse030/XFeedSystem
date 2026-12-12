@@ -61,6 +61,17 @@ type Config struct {
 			FlushBatchSize  int `mapstructure:"flush_batch_size"`
 		} `mapstructure:"counter"`
 	} `mapstructure:"event"`
+	AI struct {
+		BaseURL             string  `mapstructure:"base_url"`
+		APIKey              string  `mapstructure:"api_key"`
+		SmallModel          string  `mapstructure:"small_model"`
+		LargeModel          string  `mapstructure:"large_model"`
+		UseJSONSchema       bool    `mapstructure:"use_json_schema"`
+		RPS                 float64 `mapstructure:"rps"`
+		Burst               int     `mapstructure:"burst"`
+		MaxRetries          int     `mapstructure:"max_retries"`
+		PerAttemptTimeoutMs int     `mapstructure:"per_attempt_timeout_ms"`
+	} `mapstructure:"ai"`
 }
 
 func LoadConfig() (*Config, error) {
@@ -97,18 +108,31 @@ func LoadConfig() (*Config, error) {
 	viper.BindEnv("worker.relay_enabled")
 	viper.BindEnv("worker.batch")
 	viper.BindEnv("worker.poll_interval_ms")
+	viper.SetDefault("ai.use_json_schema", true)
+	viper.BindEnv("ai.base_url")
+	viper.BindEnv("ai.api_key")
+	viper.BindEnv("ai.small_model")
+	viper.BindEnv("ai.large_model")
+	viper.BindEnv("ai.use_json_schema")
+	viper.BindEnv("ai.rps")
+	viper.BindEnv("ai.burst")
+	viper.BindEnv("ai.max_retries")
+	viper.BindEnv("ai.per_attempt_timeout_ms")
 
 	if err := viper.ReadInConfig(); err != nil {
 		return nil, err
 	}
 
-	// 从 .env 文件只读取 COS 密钥（不影响其他任何配置）
+	// 从 .env 文件只读取密钥（进程环境变量优先，不影响其他配置）
 	envMap := loadEnvFile(configPath)
-	if ak, ok := envMap["XFEED_COS_SECRET_ID"]; ok && ak != "" {
+	if ak, ok := envMap["XFEED_COS_SECRET_ID"]; ok && ak != "" && os.Getenv("XFEED_COS_SECRET_ID") == "" {
 		viper.Set("cos.secret_id", ak)
 	}
-	if sk, ok := envMap["XFEED_COS_SECRET_KEY"]; ok && sk != "" {
+	if sk, ok := envMap["XFEED_COS_SECRET_KEY"]; ok && sk != "" && os.Getenv("XFEED_COS_SECRET_KEY") == "" {
 		viper.Set("cos.secret_key", sk)
+	}
+	if aiKey, ok := envMap["XFEED_AI_API_KEY"]; ok && aiKey != "" && os.Getenv("XFEED_AI_API_KEY") == "" {
+		viper.Set("ai.api_key", aiKey)
 	}
 
 	var config Config
@@ -133,6 +157,18 @@ func LoadConfig() (*Config, error) {
 	}
 	if config.Event.Counter.FlushBatchSize <= 0 {
 		config.Event.Counter.FlushBatchSize = 500
+	}
+	if strings.TrimSpace(config.AI.BaseURL) == "" {
+		config.AI.BaseURL = "http://127.0.0.1:18081"
+	}
+	if strings.TrimSpace(config.AI.SmallModel) == "" {
+		config.AI.SmallModel = "mock-small"
+	}
+	if strings.TrimSpace(config.AI.LargeModel) == "" {
+		config.AI.LargeModel = "mock-large"
+	}
+	if config.AI.PerAttemptTimeoutMs <= 0 {
+		config.AI.PerAttemptTimeoutMs = 8000
 	}
 	return &config, nil
 }

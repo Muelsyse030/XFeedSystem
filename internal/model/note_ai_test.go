@@ -11,6 +11,7 @@ func TestNoteVisibility(t *testing.T) {
 	}{
 		{"legacy public", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusLegacy, AuthorID: 1}, 2, true},
 		{"passed public", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusPassed, AuthorID: 1}, 2, true},
+		{"degraded public", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusDegraded, AuthorID: 1}, 2, true},
 		{"pending author", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusPending, AuthorID: 1}, 1, true},
 		{"pending private", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusPending, AuthorID: 1}, 2, false},
 		{"rejected private", Note{Status: NoteStatusPublished, AIStatus: NoteAIStatusRejected, AuthorID: 1}, 2, false},

@@ -13,9 +13,10 @@ import (
 )
 
 type OpenAIClient struct {
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
+	baseURL           string
+	apiKey            string
+	httpClient        *http.Client
+	disableJSONSchema bool
 }
 
 type openAIMessage struct {
@@ -70,6 +71,12 @@ func NewOpenAIClient(baseURL, apiKey string, httpClient *http.Client) *OpenAICli
 	}
 }
 
+// SetUseJSONSchema 控制是否发送 response_format.type="json_schema"。
+// 设为 false 时回退为 {"type":"json_object"}，便于兼容仅支持 json_object 的上游（如部分 DeepSeek 接口）。
+func (o *OpenAIClient) SetUseJSONSchema(enable bool) {
+	o.disableJSONSchema = !enable
+}
+
 func (o *OpenAIClient) ChatJSON(ctx context.Context, req ChatRequest) (rawJSON string, usage Usage, err error) {
 	if o.baseURL == "" || req.Model == "" {
 		return "", Usage{}, errors.New("baseUrl or model is empty")
@@ -78,7 +85,7 @@ func (o *OpenAIClient) ChatJSON(ctx context.Context, req ChatRequest) (rawJSON s
 		Model:          req.Model,
 		Messages:       buildMessage(req),
 		Temperature:    req.Temperature,
-		ResponseFormat: buildResponseFormat(req),
+		ResponseFormat: buildResponseFormat(req, !o.disableJSONSchema),
 	}
 	j, err := json.Marshal(payload)
 	if err != nil {
@@ -135,8 +142,8 @@ func buildMessage(req ChatRequest) []openAIMessage {
 	return message
 }
 
-func buildResponseFormat(req ChatRequest) *openAIResponseFormat {
-	if len(req.JSONSchema) > 0 {
+func buildResponseFormat(req ChatRequest, useJSONSchema bool) *openAIResponseFormat {
+	if useJSONSchema && len(req.JSONSchema) > 0 {
 		name := strings.TrimSpace(req.JSONSchemaName)
 		if name == "" {
 			name = "response"

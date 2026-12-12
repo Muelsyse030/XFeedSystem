@@ -7,7 +7,8 @@ package events
 const (
 	// StreamKey 是唯一的事件流。三个消费组各自独立推进游标，
 	// 互不干扰，feed worker 落后不会拖累 notify worker。
-	StreamKey = "xfeed:events"
+	StreamKey    = "xfeed:events"
+	DLQStreamKey = "xfeed:events:dlq"
 
 	// GroupFeed 消费组
 	GroupFeed    = "xfeed:feed"

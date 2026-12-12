@@ -58,6 +58,15 @@ services:
       XFEED_MEILISEARCH_API_KEY: ${XFEED_MEILISEARCH_API_KEY}
       XFEED_WORKER_RELAY_ENABLED: "true"
       XFEED_COS_ENABLE: "false"
+      XFEED_AI_BASE_URL: ${XFEED_AI_BASE_URL:-https://api.deepseek.com}
+      XFEED_AI_API_KEY: ${XFEED_AI_API_KEY:-}
+      XFEED_AI_SMALL_MODEL: ${XFEED_AI_SMALL_MODEL:-deepseek-chat}
+      XFEED_AI_LARGE_MODEL: ${XFEED_AI_LARGE_MODEL:-deepseek-chat}
+      XFEED_AI_USE_JSON_SCHEMA: ${XFEED_AI_USE_JSON_SCHEMA:-false}
+      XFEED_AI_RPS: ${XFEED_AI_RPS:-10}
+      XFEED_AI_BURST: ${XFEED_AI_BURST:-20}
+      XFEED_AI_MAX_RETRIES: ${XFEED_AI_MAX_RETRIES:-3}
+      XFEED_AI_PER_ATTEMPT_TIMEOUT_MS: ${XFEED_AI_PER_ATTEMPT_TIMEOUT_MS:-12000}
     depends_on:
       mysql:
         condition: service_healthy

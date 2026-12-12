@@ -4,6 +4,7 @@ import (
 	"XFeedSystem/configs"
 	"XFeedSystem/internal/cache"
 	"XFeedSystem/internal/events"
+	"XFeedSystem/internal/llm"
 	"XFeedSystem/internal/model"
 	"XFeedSystem/internal/outbox"
 	"XFeedSystem/internal/pkg/config"
@@ -12,6 +13,7 @@ import (
 	"XFeedSystem/internal/queue"
 	"XFeedSystem/internal/repo"
 	"XFeedSystem/internal/service"
+	"XFeedSystem/internal/workflow"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
@@ -112,9 +115,39 @@ func main() {
 		logger.Sugar.Infof("consumer %s (batch) 已启动", group)
 	}
 
+	// ---- AI Workflow 组装：OpenAIClient -> ResilientClient -> workflow.Engine ----
+	openAIClient := llm.NewOpenAIClient(cfg.AI.BaseURL, cfg.AI.APIKey, nil)
+	openAIClient.SetUseJSONSchema(cfg.AI.UseJSONSchema)
+
+	resilientCfg := llm.DefaultResilientConfig()
+	if cfg.AI.RPS > 0 {
+		resilientCfg.RPS = cfg.AI.RPS
+	}
+	if cfg.AI.Burst > 0 {
+		resilientCfg.Burst = cfg.AI.Burst
+	}
+	if cfg.AI.MaxRetries >= 0 {
+		resilientCfg.MaxRetries = cfg.AI.MaxRetries
+	}
+	if cfg.AI.PerAttemptTimeoutMs > 0 {
+		resilientCfg.PerAttemptTimeout = time.Duration(cfg.AI.PerAttemptTimeoutMs) * time.Millisecond
+	}
+	llmClient := llm.NewResilientClient(openAIClient, resilientCfg)
+
+	wfCfg := workflow.DefaultConfig()
+	wfCfg.SmallModel = cfg.AI.SmallModel
+	wfCfg.LargeModel = cfg.AI.LargeModel
+	wfEngine := workflow.NewEngine(llmClient, redisCache, wfCfg)
+	logger.Sugar.Infow("AI workflow engine initialized",
+		"base_url", cfg.AI.BaseURL,
+		"small_model", wfCfg.SmallModel,
+		"large_model", wfCfg.LargeModel,
+		"use_json_schema", cfg.AI.UseJSONSchema,
+	)
+
 	start(events.GroupFeed, feedHandler(feedService, followingFanout, redisCache))
 	start(events.GroupSearch, searchHandler(searchRepo, noteRepo))
-	start(events.GroupAI, AiHandler(noteRepo))
+	start(events.GroupAI, AiHandler(noteRepo, redisCache, redisDLQWriter{client: streamClient}, wfEngine))
 	startBatch(events.GroupNotify, notifyBatchHandler(notifService, userRepo, blockService))
 	startEventMonitor(ctx, db, queue.NewStream(streamClient), 10*time.Second)
 	startBatch(events.GroupCounter, counterBatchHandler(redisCache))
@@ -414,6 +447,7 @@ func startEventMonitor(ctx context.Context, db *gorm.DB, stream *queue.Stream, i
 				streamLen, _ := stream.Len(ctx)
 				feedP, _ := stream.Pending(ctx, events.GroupFeed)
 				searchP, _ := stream.Pending(ctx, events.GroupSearch)
+				aiP, _ := stream.Pending(ctx, events.GroupAI)
 				notifyP, _ := stream.Pending(ctx, events.GroupNotify)
 				counterP, _ := stream.Pending(ctx, events.GroupCounter)
 				logger.Sugar.Infow("event backlog",
@@ -421,6 +455,7 @@ func startEventMonitor(ctx context.Context, db *gorm.DB, stream *queue.Stream, i
 					"stream_len", streamLen,
 					"pending_feed", feedP,
 					"pending_search", searchP,
+					"pending_ai", aiP,
 					"pending_notify", notifyP,
 					"pending_counter", counterP,
 				)
@@ -509,10 +544,49 @@ func notifyBatchHandler(ns *service.NotificationService, ur repo.UserRepo, bs *s
 	}
 }
 
-func AiHandler(nr *repo.GormNoteRepo) queue.Handler {
+const aiIdemLockTTL = 5 * time.Minute
+
+type aiIdemLocker interface {
+	SetNX(ctx context.Context, key, value string, ttl time.Duration) (bool, error)
+	Delete(ctx context.Context, keys ...string) error
+}
+
+type aiDLQWriter interface {
+	Push(ctx context.Context, values map[string]any) error
+}
+
+type redisDLQWriter struct {
+	client *redis.Client
+}
+
+func (w redisDLQWriter) Push(ctx context.Context, values map[string]any) error {
+	if w.client == nil {
+		return nil
+	}
+	return w.client.XAdd(ctx, &redis.XAddArgs{
+		Stream: events.DLQStreamKey,
+		Values: values,
+	}).Err()
+}
+
+func aiIdemKey(noteID, eventID int64) string {
+	return fmt.Sprintf("xfeed:ai:idem:%d:%d", noteID, eventID)
+}
+
+func buildTraceID(eventID int64) string {
+	if eventID > 0 {
+		return fmt.Sprintf("evt-%d", eventID)
+	}
+	return uuid.NewString()
+}
+
+func AiHandler(nr repo.NoteRepo, locker aiIdemLocker, dlq aiDLQWriter, eng *workflow.Engine) queue.Handler {
 	return func(ctx context.Context, typ string, p events.Payload) error {
 		if typ != events.NoteCreated {
 			return nil
+		}
+		if eng == nil {
+			return errors.New("workflow engine is nil")
 		}
 		n, err := nr.GetByID(ctx, p.NoteID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -525,70 +599,98 @@ func AiHandler(nr *repo.GormNoteRepo) queue.Handler {
 			return nil
 		}
 
-		decision := ReviewNote(n.Title)
-		var aiResult *model.AiReviewResult
-		if decision == model.NoteAIStatusPassed {
-			aiResult, err = enrichNote(n)
-			if err != nil {
-				return err
+		// 1) Redis 消费幂等锁：防止消息重投并发重复烧 Token
+		idemKey := aiIdemKey(n.ID, p.EventID)
+		locked := false
+		if locker != nil {
+			acquired, lockErr := locker.SetNX(ctx, idemKey, "1", aiIdemLockTTL)
+			if lockErr != nil {
+				logger.Sugar.Warnw("ai idem lock failed, fallback to db optimistic lock", "note_id", n.ID, "err", lockErr)
+			} else if !acquired {
+				logger.Sugar.Infow("ai skip duplicate delivery", "note_id", n.ID, "event_id", p.EventID)
+				return nil
+			} else {
+				locked = true
 			}
 		}
-		result, err := nr.UpdateAIStatusAndPublishi(ctx, p.NoteID, p.AuthorID, decision, aiResult)
+
+		// 2) 执行 4 节点 AI Workflow DAG
+		traceID := buildTraceID(p.EventID)
+		wfRes, err := eng.Run(ctx, workflow.NoteInput{
+			NoteID:     n.ID,
+			TraceID:    traceID,
+			Title:      n.Title,
+			Content:    n.Content,
+			IsRichText: n.ContentFormat == service.ContentFormatRich,
+		})
 		if err != nil {
+			// 例如 Worker 收到 SIGTERM 导致的 context.Canceled：释放锁并不 ACK，重启后继续消费
+			if locked {
+				_ = locker.Delete(ctx, idemKey)
+			}
 			return err
 		}
-		if !result {
-			logger.Sugar.Info("skip status is changed or note is deleted")
+
+		// 3) 乐观状态机落库 + PASSED/DEGRADED 写 note.published Outbox 事件
+		aiReview := &model.AiReviewResult{
+			Tags:         wfRes.Tags,
+			Summary:      wfRes.Summary,
+			QualityScore: wfRes.QualityScore,
+			ContentHash:  wfRes.ContentHash,
+		}
+		updated, err := nr.UpdateAIStatusAndPublishi(ctx, n.ID, n.AuthorID, wfRes.AIStatus, aiReview)
+		if err != nil {
+			if locked {
+				_ = locker.Delete(ctx, idemKey)
+			}
+			return err
+		}
+		if !updated {
+			logger.Sugar.Infow("ai skip status already changed or note deleted", "note_id", n.ID, "trace_id", traceID)
 			return nil
 		}
-		if result == true {
-			logger.Sugar.Info("status is changed")
-			logger.Sugar.Infow("AI audit decision", "note_id", n.ID, "decision", decision)
-			return nil
+
+		// 4) 写入 ai_workflow_runs 观测追踪表
+		run := &model.AIWorkflowRun{
+			NoteID:           n.ID,
+			TraceID:          traceID,
+			Status:           wfRes.RunStatus,
+			CacheHit:         wfRes.CacheHit,
+			AuditRoute:       wfRes.AuditRoute,
+			PromptTokens:     wfRes.Usage.PromptTokens,
+			CompletionTokens: wfRes.Usage.CompletionTokens,
+			LatencyMs:        wfRes.LatencyMs,
+			DegradeReason:    wfRes.DegradeReason,
+			ErrorMessage:     wfRes.ErrorMessage,
 		}
-		logger.Sugar.Infow(
-			"AI audit decision",
+		if runErr := nr.CreateAIWorkflowRun(ctx, run); runErr != nil {
+			logger.Sugar.Warnw("record ai_workflow_runs failed", "note_id", n.ID, "trace_id", traceID, "err", runErr)
+		}
+
+		// 5) 降级消息写入 Redis Streams 死信队列（DLQ），供低峰补偿任务重跑
+		if wfRes.AIStatus == workflow.AIStatusDegraded && dlq != nil {
+			if dlqErr := dlq.Push(ctx, map[string]any{
+				"note_id":        n.ID,
+				"author_id":      n.AuthorID,
+				"trace_id":       traceID,
+				"degrade_reason": wfRes.DegradeReason,
+				"error":          wfRes.ErrorMessage,
+			}); dlqErr != nil {
+				logger.Sugar.Warnw("push ai dlq failed", "note_id", n.ID, "trace_id", traceID, "err", dlqErr)
+			}
+		}
+
+		logger.Sugar.Infow("AI workflow completed",
 			"note_id", n.ID,
-			"decision", decision,
+			"trace_id", traceID,
+			"ai_status", wfRes.AIStatus,
+			"audit_route", wfRes.AuditRoute,
+			"cache_hit", wfRes.CacheHit,
+			"prompt_tokens", wfRes.Usage.PromptTokens,
+			"completion_tokens", wfRes.Usage.CompletionTokens,
+			"latency_ms", wfRes.LatencyMs,
+			"degrade_reason", wfRes.DegradeReason,
 		)
 		return nil
 	}
-}
-
-func ReviewNote(title string) string {
-	if strings.Contains(title, "[mock:reject]") {
-		return model.NoteAIStatusRejected
-	}
-	return model.NoteAIStatusPassed
-}
-
-func enrichNote(note *model.Note) (*model.AiReviewResult, error) {
-	plainText := note.Content
-
-	if note.ContentFormat == service.ContentFormatRich {
-		plainText = cursor.StripHTML(note.Content)
-	}
-	plainText = strings.Join(strings.Fields(plainText), " ")
-	if plainText == "" {
-		return &model.AiReviewResult{
-			Tags:         nil,
-			Summary:      "",
-			QualityScore: 0,
-		}, errors.New("note content is empty after nromaliztion")
-	}
-	summary := cursor.BuildSummary(plainText, 47)
-	if summary == "" {
-		return &model.AiReviewResult{
-			Tags:         nil,
-			Summary:      "",
-			QualityScore: 0,
-		}, errors.New("note summary is empty")
-	}
-	tags := []string{"mock"}
-	qualityScore := int64(50)
-	return &model.AiReviewResult{
-		Tags:         tags,
-		Summary:      summary,
-		QualityScore: float64(qualityScore),
-	}, nil
 }
